@@ -1,4 +1,4 @@
-package com.mochyy.mochyfm
+package com.tastefm
 
 import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.ModuleHost
@@ -14,72 +14,52 @@ import kotlinx.serialization.json.longOrNull
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-data class LastFmUserInfo(
-    val name: String,
-    val realName: String? = null,
-    val url: String? = null,
-    val avatarUrl: String? = null,
-    val country: String? = null,
-    val playcount: Long? = null,
-)
-
-data class LastFmTrack(
-    val title: String,
-    val artist: String,
-    val album: String? = null,
-    val durationMs: Long? = null,
-    val artworkUrl: String? = null,
-    val url: String? = null,
-    val playedAtMs: Long? = null,
-    val matchScore: Double? = null,
-)
-
-data class LastFmArtist(
-    val name: String,
-    val url: String? = null,
-    val artworkUrl: String? = null,
-)
-
-data class LastFmTag(
-    val name: String,
-    val count: Int = 0,
-)
-
 /**
- * Lightweight Last.fm Web Services 2.0 client routed through Mochy's [ModuleHost.http]
- * so Mochy's proxy, DNS, and IP-version settings apply automatically.
+ * Audioscrobbler 2.0 backend supporting both Last.fm and Libre.fm.
  */
-class LastFmClient(
+class AudioscrobblerProvider(
+    override val service: TasteService,
     private val hostProvider: () -> ModuleHost?,
-    private val apiBaseUrl: String = DEFAULT_API_BASE,
-) {
+    private val apiBaseUrl: String = if (service == TasteService.LIBREFM) DEFAULT_LIBREFM_BASE else DEFAULT_LASTFM_BASE,
+) : TasteProvider {
+
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
-    private val trackTagCache = ConcurrentHashMap<String, List<LastFmTag>>()
-    private val artistTagCache = ConcurrentHashMap<String, List<LastFmTag>>()
+    private val trackTagCache = ConcurrentHashMap<String, List<TasteTag>>()
+    private val artistTagCache = ConcurrentHashMap<String, List<TasteTag>>()
 
     @Volatile
-    var apiKey: String = ""
+    private var apiKey: String = ""
 
-    fun clearCaches() {
+    override fun configure(username: String, apiKey: String) {
+        this.apiKey = apiKey.trim()
+    }
+
+    override fun clearCaches() {
         trackTagCache.clear()
         artistTagCache.clear()
     }
 
-    fun getUserInfo(username: String): LastFmUserInfo? {
+    override suspend fun getUserProfile(username: String): TasteUserProfile? {
         val root = call("user.getinfo", mapOf("user" to username)) ?: return null
         val user = root["user"]?.asObj() ?: return null
         val name = user.str("name") ?: return null
-        return LastFmUserInfo(
-            name = name,
-            realName = user.str("realname")?.takeIf { it.isNotBlank() },
-            url = user.str("url"),
+        return TasteUserProfile(
+            username = name,
+            displayName = user.str("realname")?.takeIf { it.isNotBlank() } ?: name,
+            profileUrl = user.str("url"),
             avatarUrl = extractImage(user["image"]),
             country = user.str("country")?.takeIf { it.isNotBlank() },
             playcount = user.str("playcount")?.toLongOrNull(),
         )
     }
 
-    fun getUserTopTracks(username: String, period: String = "1month", limit: Int = 25): List<LastFmTrack> {
+    override suspend fun getTopTracks(username: String, timeRange: String, limit: Int): List<TasteTrack> {
+        val period = when (timeRange) {
+            "short_term" -> "1month"
+            "medium_term" -> "6month"
+            "long_term" -> "overall"
+            else -> "1month"
+        }
         val root = call(
             "user.gettoptracks",
             mapOf("user" to username, "period" to period, "limit" to limit.toString()),
@@ -88,7 +68,13 @@ class LastFmClient(
         return items.mapNotNull { parseTrack(it) }
     }
 
-    fun getUserTopArtists(username: String, period: String = "1month", limit: Int = 20): List<LastFmArtist> {
+    override suspend fun getTopArtists(username: String, timeRange: String, limit: Int): List<TasteArtist> {
+        val period = when (timeRange) {
+            "short_term" -> "1month"
+            "medium_term" -> "6month"
+            "long_term" -> "overall"
+            else -> "1month"
+        }
         val root = call(
             "user.gettopartists",
             mapOf("user" to username, "period" to period, "limit" to limit.toString()),
@@ -97,7 +83,7 @@ class LastFmClient(
         return items.mapNotNull { parseArtist(it) }
     }
 
-    fun getUserRecentTracks(username: String, limit: Int = 30): List<LastFmTrack> {
+    override suspend fun getRecentTracks(username: String, limit: Int): List<TasteTrack> {
         val root = call(
             "user.getrecenttracks",
             mapOf("user" to username, "limit" to limit.toString()),
@@ -112,7 +98,7 @@ class LastFmClient(
                 ?: return@mapNotNull null
             val album = obj["album"]?.asObj()?.str("#text")?.takeIf { it.isNotBlank() }
             val uts = obj["date"]?.asObj()?.str("uts")?.toLongOrNull()?.times(1000L)
-            LastFmTrack(
+            TasteTrack(
                 title = title,
                 artist = artist,
                 album = album,
@@ -123,47 +109,34 @@ class LastFmClient(
         }
     }
 
-    fun getSimilarTracks(artist: String, track: String, limit: Int = 25): List<LastFmTrack> {
+    override suspend fun getSimilarTracks(artist: String, track: String, mbid: String?, limit: Int): List<TasteTrack> {
         val root = call(
             "track.getsimilar",
-            mapOf(
-                "artist" to artist,
-                "track" to track,
-                "autocorrect" to "1",
-                "limit" to limit.toString(),
-            ),
+            mapOf("artist" to artist, "track" to track, "autocorrect" to "1", "limit" to limit.toString()),
         ) ?: return emptyList()
         val items = root["similartracks"]?.asObj()?.get("track")?.asList() ?: return emptyList()
         return items.mapNotNull { parseTrack(it) }
     }
 
-    fun getSimilarArtists(artist: String, limit: Int = 10): List<LastFmArtist> {
+    override suspend fun getSimilarArtists(artist: String, mbid: String?, limit: Int): List<TasteArtist> {
         val root = call(
             "artist.getsimilar",
-            mapOf(
-                "artist" to artist,
-                "autocorrect" to "1",
-                "limit" to limit.toString(),
-            ),
+            mapOf("artist" to artist, "autocorrect" to "1", "limit" to limit.toString()),
         ) ?: return emptyList()
         val items = root["similarartists"]?.asObj()?.get("artist")?.asList() ?: return emptyList()
         return items.mapNotNull { parseArtist(it) }
     }
 
-    fun getArtistTopTracks(artist: String, limit: Int = 10): List<LastFmTrack> {
+    override suspend fun getArtistTopTracks(artist: String, mbid: String?, limit: Int): List<TasteTrack> {
         val root = call(
             "artist.gettoptracks",
-            mapOf(
-                "artist" to artist,
-                "autocorrect" to "1",
-                "limit" to limit.toString(),
-            ),
+            mapOf("artist" to artist, "autocorrect" to "1", "limit" to limit.toString()),
         ) ?: return emptyList()
         val items = root["toptracks"]?.asObj()?.get("track")?.asList() ?: return emptyList()
         return items.mapNotNull { parseTrack(it, fallbackArtist = artist) }
     }
 
-    fun getTrackTopTags(artist: String, track: String): List<LastFmTag> {
+    override suspend fun getTrackTags(artist: String, track: String, mbid: String?): List<TasteTag> {
         val key = "${artist.trim().lowercase()}|${track.trim().lowercase()}"
         trackTagCache[key]?.let { return it }
         val root = call(
@@ -176,7 +149,7 @@ class LastFmClient(
         return tags
     }
 
-    fun getArtistTopTags(artist: String): List<LastFmTag> {
+    override suspend fun getArtistTags(artist: String, mbid: String?): List<TasteTag> {
         val key = artist.trim().lowercase()
         artistTagCache[key]?.let { return it }
         val root = call(
@@ -189,7 +162,7 @@ class LastFmClient(
         return tags
     }
 
-    fun getChartTopTracks(limit: Int = 20): List<LastFmTrack> {
+    override suspend fun getChartTopTracks(limit: Int): List<TasteTrack> {
         val root = call("chart.gettoptracks", mapOf("limit" to limit.toString())) ?: return emptyList()
         val items = root["tracks"]?.asObj()?.get("track")?.asList() ?: return emptyList()
         return items.mapNotNull { parseTrack(it) }
@@ -197,8 +170,9 @@ class LastFmClient(
 
     private fun call(method: String, params: Map<String, String>): JsonObject? {
         val host = hostProvider() ?: return null
-        val key = apiKey.trim()
-        if (key.isEmpty()) return null
+        val key = apiKey.ifBlank {
+            if (service == TasteService.LIBREFM) "tastefm" else return null
+        }
 
         val query = buildString {
             append("?method=").append(encode(method))
@@ -213,23 +187,23 @@ class LastFmClient(
         val response = runCatching {
             host.http(HttpRequest(url = apiBaseUrl + query, method = "GET"))
         }.getOrElse { err ->
-            host.log("Last.fm HTTP error ($method): ${err.message}")
+            host.log("${service.label} HTTP error ($method): ${err.message}")
             return null
         }
         if (!response.ok) {
-            host.log("Last.fm HTTP ${response.code} for $method")
+            host.log("${service.label} HTTP ${response.code} for $method")
             return null
         }
         val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: return null
         if (root.containsKey("error")) {
-            val msg = root.str("message") ?: "Last.fm error ${root["error"]}"
-            host.log("Last.fm API error ($method): $msg")
+            val msg = root.str("message") ?: "${service.label} error ${root["error"]}"
+            host.log("${service.label} API error ($method): $msg")
             return null
         }
         return root
     }
 
-    private fun parseTrack(element: JsonElement, fallbackArtist: String? = null): LastFmTrack? {
+    private fun parseTrack(element: JsonElement, fallbackArtist: String? = null): TasteTrack? {
         val obj = element.asObj() ?: return null
         val title = obj.str("name") ?: return null
         val artist = obj["artist"]?.asObj()?.str("name")
@@ -240,32 +214,28 @@ class LastFmClient(
         val durationSec = obj.str("duration")?.toLongOrNull()
             ?: obj["duration"]?.let { runCatching { it.jsonPrimitive.longOrNull }.getOrNull() }
         val durationMs = durationSec?.takeIf { it > 0 }?.let { sec ->
-            // Last.fm sometimes returns ms (> 36000) or seconds
             if (sec > 10_000L) sec else sec * 1000L
         }
-        val matchScore = obj.str("match")?.toDoubleOrNull()
-            ?: obj["match"]?.let { runCatching { it.jsonPrimitive.contentOrNull?.toDoubleOrNull() }.getOrNull() }
-        return LastFmTrack(
+        return TasteTrack(
             title = title,
             artist = artist,
             durationMs = durationMs,
             artworkUrl = extractImage(obj["image"]),
             url = obj.str("url"),
-            matchScore = matchScore,
         )
     }
 
-    private fun parseArtist(element: JsonElement): LastFmArtist? {
+    private fun parseArtist(element: JsonElement): TasteArtist? {
         val obj = element.asObj() ?: return null
         val name = obj.str("name") ?: return null
-        return LastFmArtist(
+        return TasteArtist(
             name = name,
             url = obj.str("url"),
             artworkUrl = extractImage(obj["image"]),
         )
     }
 
-    private fun parseTags(items: List<JsonElement>?): List<LastFmTag> {
+    private fun parseTags(items: List<JsonElement>?): List<TasteTag> {
         if (items.isNullOrEmpty()) return emptyList()
         return items.mapNotNull { element ->
             val obj = element.asObj() ?: return@mapNotNull null
@@ -273,7 +243,7 @@ class LastFmClient(
             val count = obj["count"]?.let {
                 runCatching { it.jsonPrimitive.intOrNull ?: it.jsonPrimitive.contentOrNull?.toIntOrNull() }.getOrNull()
             } ?: 0
-            LastFmTag(name = name, count = count)
+            TasteTag(name = name, count = count)
         }
     }
 
@@ -282,30 +252,29 @@ class LastFmClient(
         val preferredSizes = listOf("extralarge", "large", "medium", "small")
         for (size in preferredSizes) {
             val match = arr.firstOrNull { (it as? JsonObject)?.str("size") == size } as? JsonObject
-            val url = match?.str("#text")?.takeIf { it.isNotBlank() && !isLastFmPlaceholder(it) }
+            val url = match?.str("#text")?.takeIf { it.isNotBlank() && !isPlaceholder(it) }
             if (url != null) return url
         }
-        return arr.lastOrNull()?.asObj()?.str("#text")?.takeIf { it.isNotBlank() && !isLastFmPlaceholder(it) }
+        return arr.lastOrNull()?.asObj()?.str("#text")?.takeIf { it.isNotBlank() && !isPlaceholder(it) }
     }
 
-    private fun isLastFmPlaceholder(url: String): Boolean =
+    private fun isPlaceholder(url: String): Boolean =
         url.contains("2a96cbd8b46e442fc41c2b86b821562f")
 
     private fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
 
     private fun JsonElement.asObj(): JsonObject? = this as? JsonObject
-
     private fun JsonElement.asList(): List<JsonElement> = when (this) {
         is JsonArray -> this
         is JsonObject -> listOf(this)
         else -> emptyList()
     }
-
     private fun JsonObject.str(key: String): String? =
         runCatching { this[key]?.jsonPrimitive?.contentOrNull }.getOrNull()?.takeIf { it.isNotBlank() }
 
     companion object {
-        const val DEFAULT_API_BASE = "https://ws.audioscrobbler.com/2.0/"
+        const val DEFAULT_LASTFM_BASE = "https://ws.audioscrobbler.com/2.0/"
+        const val DEFAULT_LIBREFM_BASE = "https://libre.fm/2.0/"
         private const val MAX_TAG_CACHE = 512
     }
 }

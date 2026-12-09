@@ -44,10 +44,10 @@ jobs:
           java -cp "$CP" com.mochyy.mochymusic.pack.PackCli \
             --spec pack/pack.json \
             --apk pack/build/outputs/apk/release/pack-release-unsigned.apk \
-            --out build/mochyfm.mochypck
+            --out build/tastefm.mochypck
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/mochyfm.mochypck
+          files: build/tastefm.mochypck

@@ -1,0 +1,290 @@
+package com.tastefm
+
+import com.mochyy.mochymusic.module.AccountState
+import com.mochyy.mochymusic.module.HttpRequest
+import com.mochyy.mochymusic.module.HttpResponse
+import com.mochyy.mochymusic.module.IntegrationCapability
+import com.mochyy.mochymusic.module.ModuleHost
+import com.mochyy.mochymusic.module.ModuleStorage
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+class TasteFmModuleTest {
+
+    private class FakeStorage : ModuleStorage {
+        private val map = mutableMapOf<String, String>()
+        override fun get(key: String): String? = map[key]
+        override fun set(key: String, value: String?) {
+            if (value == null) map.remove(key) else map[key] = value
+        }
+    }
+
+    private class FakeHost(
+        private val handler: (url: String) -> String,
+    ) : ModuleHost {
+        override val storage: ModuleStorage = FakeStorage()
+        override val folder: File = File(System.getProperty("java.io.tmpdir"), "tastefm-test")
+        override fun log(message: String) {}
+        override fun http(request: HttpRequest): HttpResponse =
+            HttpResponse(code = 200, body = handler(request.url).toByteArray(Charsets.UTF_8))
+    }
+
+    @Test
+    fun `track id codec round trips with optional mbid and matches ServiceLinkResolver`() {
+        val url = TrackIdCodec.buildTrackShareUrl(
+            TasteService.LISTENBRAINZ,
+            "Radiohead",
+            "Daydreaming",
+            mbid = "a31ccadc-c294-4d45-95d4-863ad2679bfd",
+        )
+        val extracted = Regex("[?&]i=([^&#]+)").find(url)?.groupValues?.get(1)
+        assertNotNull(extracted)
+        val decoded = TrackIdCodec.decodeTrackId(extracted!!)
+        assertEquals(DecodedTrackSeed("Radiohead", "Daydreaming", "a31ccadc-c294-4d45-95d4-863ad2679bfd"), decoded)
+    }
+
+    @Test
+    fun `gate filter blocks lofi and sleep metadata without false positives`() {
+        val filter = MusicGateFilter(enabled = true)
+        assertTrue(filter.isGatedByMetadata("Midnight Study Beats", "Lofi Girl"))
+        assertTrue(filter.isGatedByMetadata("Deep Sleep Rain Sounds", "Nature Audio"))
+        assertFalse(filter.isGatedByMetadata("November Rain", "Guns N' Roses"))
+        assertFalse(filter.isGatedByMetadata("Sleeping In", "The Postal Service"))
+    }
+
+    @Test
+    fun `gate filter checks tag weights and custom tags`() {
+        val filter = MusicGateFilter(enabled = true, customTagsRaw = "phonk, asmr")
+        assertTrue(filter.isGatedByTags(listOf(TasteTag("lo-fi", 85))))
+        assertTrue(filter.isGatedByTags(listOf(TasteTag("phonk", 40))))
+        assertFalse(filter.isGatedByTags(listOf(TasteTag("sleep", 3), TasteTag("indie rock", 100))))
+        assertTrue(filter.isGatedByTags(listOf(TasteTag("indie", 0), TasteTag("lofi", 0))))
+    }
+
+    @Test
+    fun `module branding and capabilities are clean and gate defaults to true`() {
+        val module = TasteFmModule()
+        assertEquals("tastefm", module.info.id)
+        assertEquals("TasteFM", module.info.name)
+        assertFalse(module.info.name.contains("Mochy", ignoreCase = true))
+        assertTrue(IntegrationCapability.MadeForYou in module.integrationCapabilities)
+        assertTrue(IntegrationCapability.Recommendations in module.integrationCapabilities)
+        assertTrue(IntegrationCapability.Radio in module.integrationCapabilities)
+        assertTrue(IntegrationCapability.TopStats in module.integrationCapabilities)
+
+        val gateField = module.fields.first { it.id == TasteFmModule.FIELD_GATE_LOFI_SLEEP }
+        assertEquals("true", gateField.default)
+        val serviceField = module.fields.first { it.id == TasteFmModule.FIELD_SERVICE }
+        assertEquals(TasteService.LISTENBRAINZ.id, serviceField.default)
+    }
+
+    @Test
+    fun `listenbrainz works without api key and gates lofi and sleep recommendations`() = runBlocking {
+        val host = FakeHost { url ->
+            when {
+                url.contains("/cf/recommendation/user/") -> """
+                    {
+                      "payload": {
+                        "mbids": [
+                          { "recording_mbid": "rec-1" },
+                          { "recording_mbid": "rec-2" }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+                url.contains("/metadata/recording/") -> """
+                    {
+                      "rec-1": {
+                        "recording": { "name": "Everything In Its Right Place", "length": 251000 },
+                        "artist": { "name": "Radiohead", "artists": [{ "artist_mbid": "art-1" }] },
+                        "release": { "name": "Kid A", "caa_release_mbid": "rel-1" },
+                        "tag": { "recording": [{ "tag": "electronic", "count": 4 }] }
+                      },
+                      "rec-2": {
+                        "recording": { "name": "Cozy Rain Lofi", "length": 140000 },
+                        "artist": { "name": "Chillhop Music", "artists": [{ "artist_mbid": "art-2" }] },
+                        "release": { "name": "Sleep Beats", "caa_release_mbid": "rel-2" },
+                        "tag": { "recording": [{ "tag": "lofi", "count": 5 }] }
+                      }
+                    }
+                """.trimIndent()
+                url.contains("/user/ardo/listens") -> """
+                    {
+                      "payload": {
+                        "listens": [
+                          {
+                            "listened_at": 1700000000,
+                            "track_metadata": {
+                              "track_name": "Weird Fishes",
+                              "artist_name": "Radiohead",
+                              "additional_info": { "recording_mbid": "rec-seed", "artist_mbids": ["art-1"] }
+                            }
+                          }
+                        ]
+                      }
+                    }
+                """.trimIndent()
+                url.contains("/stats/user/ardo/artists") -> """
+                    { "payload": { "artists": [{ "artist_name": "Radiohead", "artist_mbid": "art-1" }] } }
+                """.trimIndent()
+                url.contains("/stats/user/ardo/recordings") -> """
+                    { "payload": { "recordings": [{ "track_name": "Weird Fishes", "artist_name": "Radiohead", "recording_mbid": "rec-seed" }] } }
+                """.trimIndent()
+                url.contains("/1/artist/art-1") -> """
+                    {
+                      "similar_artists": { "artists": [{ "name": "Thom Yorke", "artist_mbid": "art-3" }] },
+                      "popular_recordings": [{ "recording_name": "Reckoner", "artist_name": "Radiohead", "recording_mbid": "rec-3" }]
+                    }
+                """.trimIndent()
+                url.contains("/1/artist/art-3") -> """
+                    {
+                      "popular_recordings": [{ "recording_name": "Dawn Chorus", "artist_name": "Thom Yorke", "recording_mbid": "rec-4" }]
+                    }
+                """.trimIndent()
+                url.contains("musicbrainz.org/ws/2/artist/") -> """{ "tags": [{ "name": "alternative", "count": 5 }] }"""
+                else -> """{}"""
+            }
+        }
+
+        val module = TasteFmModule()
+        module.attach(host)
+        // SignedOut until username is provided
+        assertTrue(module.accountState() is AccountState.SignedOut)
+
+        // ListenBrainz needs ONLY username (no API key!)
+        module.onFields(mapOf(TasteFmModule.FIELD_USERNAME to "ardo"))
+        assertEquals(AccountState.SignedIn("ListenBrainz: ardo"), module.accountState())
+
+        val shelves = module.personalizedShelves()
+        assertTrue(shelves.isNotEmpty())
+        val forYou = shelves.first { it.id == "tfm_for_you" }
+        assertEquals(listOf("Everything In Its Right Place"), forYou.tracks.map { it.title })
+
+        // Disable gate -> Cozy Rain Lofi is included
+        module.onFields(mapOf(TasteFmModule.FIELD_GATE_LOFI_SLEEP to "false"))
+        val ungatedShelves = module.personalizedShelves()
+        assertEquals(2, ungatedShelves.first { it.id == "tfm_for_you" }.tracks.size)
+    }
+
+    @Test
+    fun `lastfm requires api key while librefm does not`() = runBlocking {
+        val host = FakeHost { """{ "similartracks": { "track": [{ "name": "Teardrop", "artist": { "name": "Massive Attack" } }] }, "toptags": { "tag": [{ "name": "trip-hop", "count": 90 }] } }""" }
+        val module = TasteFmModule()
+        module.attach(host)
+
+        module.onFields(
+            mapOf(
+                TasteFmModule.FIELD_SERVICE to TasteService.LASTFM.id,
+                TasteFmModule.FIELD_USERNAME to "ardo",
+                TasteFmModule.FIELD_API_KEY to "",
+            ),
+        )
+        assertTrue(module.accountState() is AccountState.SignedOut)
+
+        module.onFields(mapOf(TasteFmModule.FIELD_API_KEY to "lfm_key_123"))
+        assertEquals(AccountState.SignedIn("Last.fm: ardo"), module.accountState())
+
+        module.onFields(
+            mapOf(
+                TasteFmModule.FIELD_SERVICE to TasteService.LIBREFM.id,
+                TasteFmModule.FIELD_API_KEY to "",
+            ),
+        )
+        assertEquals(AccountState.SignedIn("Libre.fm: ardo"), module.accountState())
+        val recs = module.recommendations(seedTracks = listOf(TrackIdCodec.encodeTrackId("Portishead", "Roads")), limit = 5)
+        assertEquals(listOf("Teardrop"), recs.map { it.title })
+    }
+
+    @Test
+    fun `home curator builds time-of-day and genre shelves without duplicates`() = runBlocking {
+        val lateNightTs = java.time.ZonedDateTime.of(2026, 12, 10, 23, 30, 0, 0, java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        val morningTs = java.time.ZonedDateTime.of(2026, 12, 10, 8, 30, 0, 0, java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+
+        val fakeProvider = object : TasteProvider {
+            override val service = TasteService.LISTENBRAINZ
+            override fun configure(username: String, apiKey: String) {}
+            override fun clearCaches() {}
+            override suspend fun getUserProfile(username: String) = null
+            override suspend fun getTopTracks(username: String, timeRange: String, limit: Int) = emptyList<TasteTrack>()
+            override suspend fun getTopArtists(username: String, timeRange: String, limit: Int) = listOf(
+                TasteArtist("Radiohead", mbid = "a1"),
+                TasteArtist("Portishead", mbid = "a2"),
+            )
+            override suspend fun getRecentTracks(username: String, limit: Int) = listOf(
+                TasteTrack("All I Need", "Radiohead", playedAtMs = lateNightTs),
+                TasteTrack("Morning Bell", "Radiohead", playedAtMs = morningTs),
+            )
+            override suspend fun getSimilarTracks(artist: String, track: String, mbid: String?, limit: Int) = listOf(
+                TasteTrack("Nude", "Radiohead"),
+                TasteTrack("Roads", "Portishead"),
+            )
+            override suspend fun getSimilarArtists(artist: String, mbid: String?, limit: Int) = emptyList<TasteArtist>()
+            override suspend fun getArtistTopTracks(artist: String, mbid: String?, limit: Int) = when (artist) {
+                "Radiohead" -> listOf(TasteTrack("Reckoner", "Radiohead"))
+                "Portishead" -> listOf(TasteTrack("Glory Box", "Portishead"))
+                else -> emptyList()
+            }
+            override suspend fun getTrackTags(artist: String, track: String, mbid: String?) = listOf(TasteTag("electronic", 90))
+            override suspend fun getArtistTags(artist: String, mbid: String?) = listOf(TasteTag("electronic", 90))
+        }
+
+        val shelves = HomeCurator.buildShelves(
+            provider = fakeProvider,
+            username = "ardo",
+            gateFilter = MusicGateFilter(enabled = true),
+            currentHour = 23,
+            zoneId = java.time.ZoneOffset.UTC,
+            toIntegrationTrack = { t ->
+                com.mochyy.mochymusic.module.IntegrationTrack(title = t.title, artist = t.artist)
+            },
+        )
+
+        assertTrue(shelves.any { it.id == "tfm_tod_late_night" && it.title == "Late Night Rotation" })
+        assertTrue(shelves.any { it.id == "tfm_genre_electronic" && it.title == "Electronic Mix" })
+        val allTitles = shelves.flatMap { s -> s.tracks.map { "${it.artist}|${it.title}" } }
+        assertEquals(allTitles.size, allTitles.distinct().size)
+    }
+
+    @Test
+    fun `topStats most played gates lofi tracks even when only artist has lofi tag`() = runBlocking {
+        val fakeProvider = object : TasteProvider {
+            override val service = TasteService.LISTENBRAINZ
+            override fun configure(username: String, apiKey: String) {}
+            override fun clearCaches() {}
+            override suspend fun getUserProfile(username: String) = null
+            override suspend fun getTopTracks(username: String, timeRange: String, limit: Int) = listOf(
+                TasteTrack("Night Walk", "Jinsang", tags = listOf(TasteTag("instrumental", 80))),
+                TasteTrack("Nude", "Radiohead", tags = listOf(TasteTag("alternative", 90))),
+            )
+            override suspend fun getTopArtists(username: String, timeRange: String, limit: Int) = listOf(
+                TasteArtist("Jinsang"),
+                TasteArtist("Radiohead"),
+            )
+            override suspend fun getRecentTracks(username: String, limit: Int) = emptyList<TasteTrack>()
+            override suspend fun getSimilarTracks(artist: String, track: String, mbid: String?, limit: Int) = emptyList<TasteTrack>()
+            override suspend fun getSimilarArtists(artist: String, mbid: String?, limit: Int) = emptyList<TasteArtist>()
+            override suspend fun getArtistTopTracks(artist: String, mbid: String?, limit: Int) = emptyList<TasteTrack>()
+            override suspend fun getTrackTags(artist: String, track: String, mbid: String?) = emptyList<TasteTag>()
+            override suspend fun getArtistTags(artist: String, mbid: String?) = when (artist) {
+                "Jinsang" -> listOf(TasteTag("lofi", 95))
+                else -> listOf(TasteTag("alternative", 90))
+            }
+        }
+
+        val module = TasteFmModule(customProviders = mapOf(TasteService.LISTENBRAINZ to fakeProvider))
+        module.attach(FakeHost { "{}" })
+        module.onFields(mapOf(TasteFmModule.FIELD_USERNAME to "ardo"))
+
+        val shortStats = module.topStats("short_term", 10)
+        assertEquals(listOf("Nude"), shortStats.topTracks.map { it.title })
+        assertEquals(listOf("Radiohead"), shortStats.topArtists.map { it.name })
+
+        val longStats = module.topStats("long_term", 10)
+        assertEquals(listOf("Nude"), longStats.topTracks.map { it.title })
+    }
+}

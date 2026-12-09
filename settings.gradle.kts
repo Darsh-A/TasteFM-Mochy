@@ -15,7 +15,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "MochyFM"
+rootProject.name = "TasteFM"
 include(":mochy-api")
 include(":mochy-bridge")
 include(":core")

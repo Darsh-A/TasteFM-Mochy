@@ -3,15 +3,15 @@ plugins {
 }
 
 android {
-    namespace = "com.mochyy.pack.lastfm"
+    namespace = "com.tastefm.pack"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.mochyy.pack.lastfm"
+        applicationId = "com.tastefm.pack"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
