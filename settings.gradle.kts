@@ -17,6 +17,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "MochyFM"
 include(":mochy-api")
+include(":mochy-bridge")
 include(":core")
 // Include :pack when Android SDK is configured (e.g. ANDROID_HOME set or CI)
 val hasAndroidSdk = System.getenv("ANDROID_HOME") != null ||

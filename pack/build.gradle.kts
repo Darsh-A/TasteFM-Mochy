@@ -38,5 +38,5 @@ android {
 dependencies {
     implementation(project(":core"))
     compileOnly(project(":mochy-api"))
-    implementation("com.github.realidkroo.mochypck:bridge:main-SNAPSHOT")
+    implementation(project(":mochy-bridge"))
 }

@@ -27,19 +27,19 @@ jobs:
       - name: Build pack APK
         run: ./gradlew :pack:assembleRelease
 
-      - name: Build mochypck compiler
+      - name: Build Mochy pack compiler
         run: |
-          git clone --depth 1 https://github.com/realidkroo/mochypck /tmp/mochypck
-          cd /tmp/mochypck
-          ./gradlew :compiler:installDist
+          git clone --depth 1 https://github.com/realidkroo/Mochy-Music /tmp/Mochy-Music
+          cd /tmp/Mochy-Music
+          ./gradlew :modules:pack:jar
 
       - name: Compile mochyfm.mochypck
         run: |
-          /tmp/mochypck/compiler/build/install/mochypck/bin/mochypck compile \
+          CP="/tmp/Mochy-Music/modules/pack/build/libs/*:$(find ~/.gradle/caches -name 'kotlinx-serialization-json-jvm-*.jar' -o -name 'kotlinx-serialization-core-jvm-*.jar' -o -name 'kotlin-stdlib-*.jar' | tr '\n' ':')"
+          java -cp "$CP" com.mochyy.mochymusic.pack.PackCli \
             --spec pack/pack.json \
             --apk pack/build/outputs/apk/release/pack-release-unsigned.apk \
             --out build/mochyfm.mochypck
-          /tmp/mochypck/compiler/build/install/mochypck/bin/mochypck verify build/mochyfm.mochypck
 
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/')
