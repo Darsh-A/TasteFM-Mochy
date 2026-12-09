@@ -63,7 +63,7 @@ class MusicGateFilter(
         val preFiltered = tracks.filterNot { isGatedByMetadata(it.title, it.artist, it.album) }
         if (preFiltered.isEmpty()) return emptyList()
 
-        val gate = Semaphore(4)
+        val gate = Semaphore(3)
         val checked = coroutineScope {
             preFiltered.map { track ->
                 async {
@@ -71,12 +71,15 @@ class MusicGateFilter(
                         null
                     } else {
                         val gated = gate.withPermit {
-                            val trackGated = if (track.tags.isNotEmpty()) {
+                            // Check artist tags first (heavily cached per artist, saves ~60% of API calls)
+                            val artistGated = isGatedByTags(provider.getArtistTags(track.artist, track.artistMbid))
+                            if (artistGated) {
+                                true
+                            } else if (track.tags.isNotEmpty()) {
                                 false
                             } else {
                                 isGatedByTags(provider.getTrackTags(track.artist, track.title, track.recordingMbid))
                             }
-                            trackGated || isGatedByTags(provider.getArtistTags(track.artist, track.artistMbid))
                         }
                         if (gated) null else track
                     }

@@ -2,6 +2,9 @@ package com.tastefm
 
 import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.ModuleHost
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -26,6 +29,8 @@ class AudioscrobblerProvider(
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val trackTagCache = ConcurrentHashMap<String, List<TasteTag>>()
     private val artistTagCache = ConcurrentHashMap<String, List<TasteTag>>()
+    private val responseCache = ConcurrentHashMap<String, Pair<Long, JsonObject>>()
+    private val requestGate = Semaphore(3)
 
     @Volatile
     private var apiKey: String = ""
@@ -37,6 +42,7 @@ class AudioscrobblerProvider(
     override fun clearCaches() {
         trackTagCache.clear()
         artistTagCache.clear()
+        responseCache.clear()
     }
 
     override suspend fun getUserProfile(username: String): TasteUserProfile? {
@@ -168,7 +174,7 @@ class AudioscrobblerProvider(
         return items.mapNotNull { parseTrack(it) }
     }
 
-    private fun call(method: String, params: Map<String, String>): JsonObject? {
+    private suspend fun call(method: String, params: Map<String, String>): JsonObject? {
         val host = hostProvider() ?: return null
         val key = apiKey.ifBlank {
             if (service == TasteService.LIBREFM) "tastefm" else return null
@@ -184,23 +190,44 @@ class AudioscrobblerProvider(
                 }
             }
         }
-        val response = runCatching {
-            host.http(HttpRequest(url = apiBaseUrl + query, method = "GET"))
-        }.getOrElse { err ->
-            host.log("${service.label} HTTP error ($method): ${err.message}")
-            return null
+        val cacheKey = "$method|$query"
+        val now = System.currentTimeMillis()
+        responseCache[cacheKey]?.let { (ts, cached) ->
+            if (now - ts < RESPONSE_CACHE_TTL_MS) return cached
         }
-        if (!response.ok) {
-            host.log("${service.label} HTTP ${response.code} for $method")
-            return null
+        repeat(2) { attempt ->
+            val response = requestGate.withPermit {
+                runCatching {
+                    host.http(HttpRequest(url = apiBaseUrl + query, method = "GET"))
+                }.getOrElse { err ->
+                    host.log("${service.label} HTTP error ($method): ${err.message}")
+                    return null
+                }
+            }
+            if (response.code == 429 && attempt == 0) {
+                delay(450)
+                return@repeat
+            }
+            if (!response.ok) {
+                host.log("${service.label} HTTP ${response.code} for $method")
+                return null
+            }
+            val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: return null
+            if (root.containsKey("error")) {
+                val errCode = root["error"]?.jsonPrimitive?.intOrNull
+                if (errCode == 29 && attempt == 0) {
+                    delay(450)
+                    return@repeat
+                }
+                val msg = root.str("message") ?: "${service.label} error ${root["error"]}"
+                host.log("${service.label} API error ($method): $msg")
+                return null
+            }
+            if (responseCache.size >= MAX_RESPONSE_CACHE) responseCache.clear()
+            responseCache[cacheKey] = now to root
+            return root
         }
-        val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: return null
-        if (root.containsKey("error")) {
-            val msg = root.str("message") ?: "${service.label} error ${root["error"]}"
-            host.log("${service.label} API error ($method): $msg")
-            return null
-        }
-        return root
+        return null
     }
 
     private fun parseTrack(element: JsonElement, fallbackArtist: String? = null): TasteTrack? {
@@ -276,5 +303,7 @@ class AudioscrobblerProvider(
         const val DEFAULT_LASTFM_BASE = "https://ws.audioscrobbler.com/2.0/"
         const val DEFAULT_LIBREFM_BASE = "https://libre.fm/2.0/"
         private const val MAX_TAG_CACHE = 512
+        private const val MAX_RESPONSE_CACHE = 128
+        private const val RESPONSE_CACHE_TTL_MS = 120_000L
     }
 }

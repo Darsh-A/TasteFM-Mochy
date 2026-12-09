@@ -34,7 +34,7 @@ class TasteFmModule @JvmOverloads constructor(
     override val info = ModuleInfo(
         id = MODULE_ID,
         name = "TasteFM",
-        version = "1.1.0",
+        version = "1.1.1",
         description = "Personalized suggestions, rotation shelves, and Up Next radio powered by ListenBrainz, Last.fm, and Libre.fm — with built-in Lo-fi & Sleep gating.",
         apiVersion = MODULE_API_VERSION,
         sourceUrl = "https://github.com/Darsh-A/TasteFM-Mochy",

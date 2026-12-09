@@ -44,10 +44,10 @@ object HomeCurator {
         toIntegrationTrack: (TasteTrack) -> com.mochyy.mochymusic.module.IntegrationTrack,
     ): List<IntegrationShelf> {
         val (cfRecsRaw, recentRaw, shortArtistsRaw, longTracksRaw) = coroutineScope {
-            val cfDef = async { provider.getPersonalizedRecommendations(username, limit = 24) }
-            val recentDef = async { provider.getRecentTracks(username, limit = 80) }
-            val artistsDef = async { provider.getTopArtists(username, "short_term", limit = 12) }
-            val longDef = async { provider.getTopTracks(username, "long_term", limit = 15) }
+            val cfDef = async { provider.getPersonalizedRecommendations(username, limit = 20) }
+            val recentDef = async { provider.getRecentTracks(username, limit = 40) }
+            val artistsDef = async { provider.getTopArtists(username, "short_term", limit = 10) }
+            val longDef = async { provider.getTopTracks(username, "long_term", limit = 12) }
             Quad(cfDef.await(), recentDef.await(), artistsDef.await(), longDef.await())
         }
 
