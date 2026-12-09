@@ -1,0 +1,22 @@
+{
+  "packId": "com.mochyy.pack.lastfm",
+  "name": "MochyFM (Last.fm Home & Algorithm)",
+  "version": "1.0.0",
+  "versionCode": 1,
+  "description": "Provides Home suggestions, Next Plays, and Queue recommendations powered by Last.fm, with Lo-fi & Sleep music gating enabled by default.",
+  "author": "MochyFM",
+  "moduleApiVersion": 4,
+  "providers": [
+    {
+      "id": "lastfm",
+      "name": "Last.fm",
+      "displayName": "Last.fm",
+      "description": "Last.fm Home & Queue algorithm with built-in Lo-fi & Sleep music gating.",
+      "entryClass": "com.mochyy.mochyfm.LastFmModule",
+      "capabilities": ["integration"],
+      "defaultPriority": 70,
+      "requiresAccount": false,
+      "enabledByDefault": true
+    }
+  ]
+}

@@ -1,0 +1,48 @@
+name: Build & Release MochyFM Pack
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Run unit tests
+        run: ./gradlew :core:test
+
+      - name: Build pack APK
+        run: ./gradlew :pack:assembleRelease
+
+      - name: Build mochypck compiler
+        run: |
+          git clone --depth 1 https://github.com/realidkroo/mochypck /tmp/mochypck
+          cd /tmp/mochypck
+          ./gradlew :compiler:installDist
+
+      - name: Compile mochyfm.mochypck
+        run: |
+          /tmp/mochypck/compiler/build/install/mochypck/bin/mochypck compile \
+            --spec pack/pack.json \
+            --apk pack/build/outputs/apk/release/pack-release-unsigned.apk \
+            --out build/mochyfm.mochypck
+          /tmp/mochypck/compiler/build/install/mochypck/bin/mochypck verify build/mochyfm.mochypck
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/mochyfm.mochypck
