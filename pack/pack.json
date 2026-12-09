@@ -1,8 +1,8 @@
 {
   "packId": "com.tastefm.pack",
   "name": "TasteFM",
-  "version": "1.1.1",
-  "versionCode": 3,
+  "version": "1.1.2",
+  "versionCode": 4,
   "description": "Personalized suggestions, rotation shelves, and Up Next radio powered by ListenBrainz, Last.fm, and Libre.fm — with built-in Lo-fi & Sleep gating.",
   "author": "TasteFM",
   "moduleApiVersion": 4,
@@ -13,7 +13,7 @@
       "displayName": "TasteFM",
       "description": "ListenBrainz, Last.fm, and Libre.fm recommendations with Lo-fi & Sleep music gating.",
       "entryClass": "com.tastefm.TasteFmModule",
-      "capabilities": ["integration"],
+      "capabilities": ["home", "radio", "integration"],
       "defaultPriority": 70,
       "requiresAccount": false,
       "enabledByDefault": true

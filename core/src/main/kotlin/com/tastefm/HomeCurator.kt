@@ -44,17 +44,17 @@ object HomeCurator {
         toIntegrationTrack: (TasteTrack) -> com.mochyy.mochymusic.module.IntegrationTrack,
     ): List<IntegrationShelf> {
         val (cfRecsRaw, recentRaw, shortArtistsRaw, longTracksRaw) = coroutineScope {
-            val cfDef = async { provider.getPersonalizedRecommendations(username, limit = 20) }
-            val recentDef = async { provider.getRecentTracks(username, limit = 40) }
-            val artistsDef = async { provider.getTopArtists(username, "short_term", limit = 10) }
-            val longDef = async { provider.getTopTracks(username, "long_term", limit = 12) }
+            val cfDef = async { provider.getPersonalizedRecommendations(username, limit = 16) }
+            val recentDef = async { provider.getRecentTracks(username, limit = 30) }
+            val artistsDef = async { provider.getTopArtists(username, "short_term", limit = 8) }
+            val longDef = async { provider.getTopTracks(username, "long_term", limit = 8) }
             Quad(cfDef.await(), recentDef.await(), artistsDef.await(), longDef.await())
         }
 
         val shelves = mutableListOf<IntegrationShelf>()
         val seenTrackKeys = HashSet<String>()
 
-        fun takeDiverse(tracks: List<TasteTrack>, max: Int = 12, maxPerArtist: Int = 2): List<TasteTrack> {
+        fun takeDiverse(tracks: List<TasteTrack>, max: Int = 8, maxPerArtist: Int = 2): List<TasteTrack> {
             val picked = mutableListOf<TasteTrack>()
             val artistCounts = HashMap<String, Int>()
             for (t in tracks) {
@@ -76,18 +76,16 @@ object HomeCurator {
             val ts = track.playedAtMs ?: return@filter false
             val hour = Instant.ofEpochMilli(ts).atZone(zoneId).hour
             DayPeriod.fromHour(hour) == period
-        }
+        }.distinctBy { "${it.artist.trim().lowercase()}|${it.title.trim().lowercase()}" }.take(12)
         if (periodTracksRaw.isNotEmpty()) {
-            val cleanPeriodSeeds = gateFilter.filterTracks(periodTracksRaw, provider, maxResults = 6)
+            val cleanPeriodSeeds = gateFilter.filterTracks(periodTracksRaw, provider, maxResults = 5)
                 .distinctBy { it.artist.trim().lowercase() }
-            val expandedPeriod = coroutineScope {
-                cleanPeriodSeeds.take(2).map { seed ->
-                    async { provider.getSimilarTracks(seed.artist, seed.title, seed.recordingMbid, limit = 10) }
-                }.awaitAll().flatten()
-            }
+            val expandedPeriod = cleanPeriodSeeds.firstOrNull()?.let { seed ->
+                provider.getSimilarTracks(seed.artist, seed.title, seed.recordingMbid, limit = 10)
+            }.orEmpty()
             val combinedPeriod = (cleanPeriodSeeds + expandedPeriod)
-            val periodPicked = takeDiverse(gateFilter.filterTracks(combinedPeriod, provider, maxResults = 16), max = 12)
-            if (periodPicked.isNotEmpty()) {
+            val periodPicked = takeDiverse(gateFilter.filterTracks(combinedPeriod, provider, maxResults = 12), max = 8)
+            if (periodPicked.size >= 4) {
                 shelves += IntegrationShelf(
                     id = "tfm_tod_${period.name.lowercase()}",
                     title = period.shelfTitle,

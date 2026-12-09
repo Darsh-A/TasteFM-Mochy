@@ -35,8 +35,13 @@ class AudioscrobblerProvider(
     @Volatile
     private var apiKey: String = ""
 
+    @Volatile
+    var lastError: String? = null
+        private set
+
     override fun configure(username: String, apiKey: String) {
         this.apiKey = apiKey.trim()
+        this.lastError = null
     }
 
     override fun clearCaches() {
@@ -200,7 +205,8 @@ class AudioscrobblerProvider(
                 runCatching {
                     host.http(HttpRequest(url = apiBaseUrl + query, method = "GET"))
                 }.getOrElse { err ->
-                    host.log("${service.label} HTTP error ($method): ${err.message}")
+                    lastError = "HTTP error ($method): ${err.message}"
+                    host.log("${service.label} ${lastError}")
                     return null
                 }
             }
@@ -209,10 +215,17 @@ class AudioscrobblerProvider(
                 return@repeat
             }
             if (!response.ok) {
-                host.log("${service.label} HTTP ${response.code} for $method")
+                val apiMsg = runCatching {
+                    json.parseToJsonElement(response.text).jsonObject.str("message")
+                }.getOrNull()
+                lastError = "HTTP ${response.code} ($method)${apiMsg?.let { ": $it" }.orEmpty()}"
+                host.log("${service.label} $lastError")
                 return null
             }
-            val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: return null
+            val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: run {
+                lastError = "Invalid JSON from ${service.label} ($method)"
+                return null
+            }
             if (root.containsKey("error")) {
                 val errCode = root["error"]?.jsonPrimitive?.intOrNull
                 if (errCode == 29 && attempt == 0) {
@@ -220,9 +233,11 @@ class AudioscrobblerProvider(
                     return@repeat
                 }
                 val msg = root.str("message") ?: "${service.label} error ${root["error"]}"
+                lastError = "${service.label} error ${errCode ?: ""}: $msg".trim()
                 host.log("${service.label} API error ($method): $msg")
                 return null
             }
+            lastError = null
             if (responseCache.size >= MAX_RESPONSE_CACHE) responseCache.clear()
             responseCache[cacheKey] = now to root
             return root

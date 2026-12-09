@@ -34,7 +34,7 @@ class TasteFmModule @JvmOverloads constructor(
     override val info = ModuleInfo(
         id = MODULE_ID,
         name = "TasteFM",
-        version = "1.1.1",
+        version = "1.1.2",
         description = "Personalized suggestions, rotation shelves, and Up Next radio powered by ListenBrainz, Last.fm, and Libre.fm — with built-in Lo-fi & Sleep gating.",
         apiVersion = MODULE_API_VERSION,
         sourceUrl = "https://github.com/Darsh-A/TasteFM-Mochy",
@@ -186,9 +186,17 @@ class TasteFmModule @JvmOverloads constructor(
 
     override suspend fun verifyAccount(): AccountState {
         if (!isConfigured()) return AccountState.SignedOut
-        val profile = provider().getUserProfile(username.trim())
-            ?: return AccountState.Expired("Could not verify ${activeService.label} user '${username.trim()}'")
-        return AccountState.SignedIn("${activeService.label}: ${profile.username}")
+        val user = username.trim()
+        val p = provider()
+        val profile = p.getUserProfile(user)
+        if (profile == null) {
+            val detail = (p as? AudioscrobblerProvider)?.lastError
+                ?: "Could not verify ${activeService.label} user '$user'"
+            return AccountState.Expired(detail)
+        }
+        val recentCount = p.getRecentTracks(user, 5).size
+        val topCount = p.getTopTracks(user, "short_term", 5).size
+        return AccountState.SignedIn("${activeService.label}: ${profile.username} ($topCount top, $recentCount recent)")
     }
 
     override fun signOut() {
@@ -218,7 +226,7 @@ class TasteFmModule @JvmOverloads constructor(
         if (!isConfigured()) return IntegrationTopStats(timeRange)
         val user = username.trim()
         val p = provider()
-        val fetchLimit = if (gateFilter.enabled && gateFilter.gateTopStatsAndShelves) (limit * 2).coerceAtMost(50) else limit
+        val fetchLimit = if (gateFilter.enabled && gateFilter.gateTopStatsAndShelves) (limit + 6).coerceAtMost(30) else limit
 
         val (rawTracks, rawArtists) = coroutineScope {
             val tDef = async { p.getTopTracks(user, timeRange, fetchLimit) }

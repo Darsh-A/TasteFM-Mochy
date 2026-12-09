@@ -222,6 +222,9 @@ class TasteFmModuleTest {
             override suspend fun getSimilarTracks(artist: String, track: String, mbid: String?, limit: Int) = listOf(
                 TasteTrack("Nude", "Radiohead"),
                 TasteTrack("Roads", "Portishead"),
+                TasteTrack("Teardrop", "Massive Attack"),
+                TasteTrack("Glory Box", "Portishead"),
+                TasteTrack("Angel", "Massive Attack"),
             )
             override suspend fun getSimilarArtists(artist: String, mbid: String?, limit: Int) = emptyList<TasteArtist>()
             override suspend fun getArtistTopTracks(artist: String, mbid: String?, limit: Int) = when (artist) {
@@ -286,5 +289,89 @@ class TasteFmModuleTest {
 
         val longStats = module.topStats("long_term", 10)
         assertEquals(listOf("Nude"), longStats.topTracks.map { it.title })
+    }
+
+    @Test
+    fun `bridgedModule over moduleSide round trips fields accountState personalizedShelves and topStats for LastFm`() = runBlocking {
+        val storage = mutableMapOf<String, String>()
+        val side = com.mochyy.mochymusic.module.bridge.ModuleSide()
+        val bridged = com.mochyy.mochymusic.module.bridge.BridgedModule.open(side, "com.tastefm.TasteFmModule")
+        assertTrue(bridged.supportsServiceIntegration)
+        assertTrue(IntegrationCapability.MadeForYou in bridged.integrationCapabilities)
+        assertTrue(IntegrationCapability.Recommendations in bridged.integrationCapabilities)
+
+        bridged.attach(object : ModuleHost {
+            override val storage: ModuleStorage = object : ModuleStorage {
+                override fun get(key: String): String? = storage[key]
+                override fun set(key: String, value: String?) {
+                    if (value == null) storage.remove(key) else storage[key] = value
+                }
+            }
+            override val folder: File = File(System.getProperty("java.io.tmpdir"), "tastefm-bridge-test")
+            override fun log(message: String) {}
+            override fun http(request: HttpRequest): HttpResponse {
+                val url = request.url
+                val payload = when {
+                    "user.gettoptracks" in url -> """{"toptracks":{"track":[
+                        {"name":"Weird Fishes","duration":"318","artist":{"name":"Radiohead"}},
+                        {"name":"Reckoner","duration":"290","artist":{"name":"Radiohead"}},
+                        {"name":"Nude","duration":"255","artist":{"name":"Radiohead"}},
+                        {"name":"All I Need","duration":"228","artist":{"name":"Radiohead"}}
+                    ]}}"""
+                    "user.gettopartists" in url -> """{"topartists":{"artist":[{"name":"Radiohead"},{"name":"Portishead"}]}}"""
+                    "user.getrecenttracks" in url -> """{"recenttracks":{"track":[
+                        {"name":"Weird Fishes","artist":{"#text":"Radiohead"},"date":{"uts":"1796830000"}},
+                        {"name":"Roads","artist":{"#text":"Portishead"},"date":{"uts":"1796829000"}}
+                    ]}}"""
+                    "track.getsimilar" in url -> """{"similartracks":{"track":[
+                        {"name":"Everything In Its Right Place","duration":"251","artist":{"name":"Radiohead"}},
+                        {"name":"Teardrop","duration":"329","artist":{"name":"Massive Attack"}},
+                        {"name":"Glory Box","duration":"305","artist":{"name":"Portishead"}},
+                        {"name":"Angel","duration":"379","artist":{"name":"Massive Attack"}}
+                    ]}}"""
+                    "artist.getsimilar" in url -> """{"similarartists":{"artist":[{"name":"Thom Yorke"}]}}"""
+                    "artist.gettoptracks" in url -> """{"toptracks":{"track":[
+                        {"name":"Dawn Chorus","duration":"323","artist":{"name":"Thom Yorke"}},
+                        {"name":"Hearing Damage","duration":"304","artist":{"name":"Thom Yorke"}}
+                    ]}}"""
+                    "track.gettoptags" in url -> """{"toptags":{"tag":[{"name":"alternative","count":90}]}}"""
+                    "artist.gettoptags" in url -> """{"toptags":{"tag":[{"name":"alternative","count":90}]}}"""
+                    "chart.gettoptracks" in url -> """{"tracks":{"track":[
+                        {"name":"Karma Police","duration":"264","artist":{"name":"Radiohead"}},
+                        {"name":"Black Star","duration":"247","artist":{"name":"Radiohead"}},
+                        {"name":"The Rip","duration":"269","artist":{"name":"Portishead"}},
+                        {"name":"Sour Times","duration":"251","artist":{"name":"Portishead"}}
+                    ]}}"""
+                    else -> "{}"
+                }
+                return HttpResponse(200, payload.toByteArray(Charsets.UTF_8))
+            }
+        })
+
+        bridged.onFields(
+            mapOf(
+                "service" to "lastfm",
+                "username" to "ardo",
+                "api_key" to "abc123",
+                "gate_lofi_sleep" to "true",
+                "gate_top_stats" to "true",
+                "custom_gated_tags" to "",
+            ),
+        )
+        assertEquals(AccountState.SignedIn("Last.fm: ardo"), bridged.accountState())
+
+        val shelves = bridged.personalizedShelves()
+        assertTrue("Expected non-empty shelves over BridgedModule, got $shelves", shelves.isNotEmpty())
+
+        val stats = bridged.topStats("short_term", 12)
+        assertEquals(4, stats.topTracks.size)
+
+        val link = bridged.matchTrackLink("Daydreaming", listOf("Radiohead"))
+        assertNotNull(link)
+        val seedId = Regex("[?&]i=([^&#]+)").find(link!!)?.groupValues?.get(1)!!
+        val recs = bridged.recommendations(seedTracks = listOf(seedId), limit = 10)
+        assertTrue("Expected non-empty recommendations over BridgedModule", recs.isNotEmpty())
+
+        bridged.close()
     }
 }
