@@ -349,7 +349,7 @@ class ListenBrainzProvider(
         const val DEFAULT_LB_API_BASE = "https://api.listenbrainz.org"
         const val DEFAULT_LB_LABS_BASE = "https://labs.api.listenbrainz.org"
         const val DEFAULT_MB_API_BASE = "https://musicbrainz.org/ws/2"
-        private const val USER_AGENT = "TasteFM/1.1.0 (https://github.com/Darsh-A/MochyFM)"
+        private const val USER_AGENT = "TasteFM/1.1.0 (https://github.com/Darsh-A/TasteFM-Mochy)"
         private const val SIMILAR_ALGORITHM =
             "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30_top_n_listeners_1000"
         private const val MAX_TAG_CACHE = 512

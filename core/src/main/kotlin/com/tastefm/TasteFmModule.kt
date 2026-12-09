@@ -37,7 +37,7 @@ class TasteFmModule @JvmOverloads constructor(
         version = "1.1.0",
         description = "Personalized suggestions, rotation shelves, and Up Next radio powered by ListenBrainz, Last.fm, and Libre.fm — with built-in Lo-fi & Sleep gating.",
         apiVersion = MODULE_API_VERSION,
-        sourceUrl = "https://github.com/Darsh-A/MochyFM",
+        sourceUrl = "https://github.com/Darsh-A/TasteFM-Mochy",
         author = "TasteFM",
     )
 

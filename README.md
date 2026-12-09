@@ -16,7 +16,7 @@ A scrobble-driven recommendation and Up Next radio pack (`.mochypck`) supporting
 
 ## Setup
 
-1. Add `tastefm.mochypck` from [Releases](https://github.com/Darsh-A/MochyFM/releases) (or paste `https://github.com/Darsh-A/MochyFM` under **Settings → Modules → Module packs (.mochypck)**).
+1. Add `tastefm.mochypck` from [Releases](https://github.com/Darsh-A/TasteFM-Mochy/releases) (or paste `https://github.com/Darsh-A/TasteFM-Mochy` under **Settings → Modules → Module packs (.mochypck)**).
 2. Open **TasteFM** settings, pick your **Service** (`ListenBrainz`, `Last.fm`, or `Libre.fm`), and enter your **Username** (and **API Key** if using Last.fm).
 3. Drag **TasteFM** to the top of the **Home** and **Queue** blocks in **Settings → Modules**.
 
