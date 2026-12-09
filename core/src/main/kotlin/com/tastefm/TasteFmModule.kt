@@ -34,7 +34,7 @@ class TasteFmModule @JvmOverloads constructor(
     override val info = ModuleInfo(
         id = MODULE_ID,
         name = "TasteFM",
-        version = "1.1.2",
+        version = "1.1.3",
         description = "Personalized suggestions, rotation shelves, and Up Next radio powered by ListenBrainz, Last.fm, and Libre.fm — with built-in Lo-fi & Sleep gating.",
         apiVersion = MODULE_API_VERSION,
         sourceUrl = "https://github.com/Darsh-A/TasteFM-Mochy",
@@ -90,11 +90,11 @@ class TasteFmModule @JvmOverloads constructor(
         ),
         ModuleField(
             id = FIELD_API_KEY,
-            label = "API Key (Last.fm only)",
+            label = "API Key / User Token",
             kind = FieldKind.Text,
             default = "",
-            hint = "Optional unless using Last.fm",
-            description = "Required only when Service is set to Last.fm. Leave blank for ListenBrainz or Libre.fm.",
+            hint = "Optional for ListenBrainz, required for Last.fm",
+            description = "Optional ListenBrainz user token (unlocks fast metadata & artist top tracks) or required Last.fm API key.",
         ),
         ModuleField(
             id = FIELD_GATE_LOFI_SLEEP,

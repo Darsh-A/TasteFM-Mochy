@@ -135,15 +135,29 @@ class TasteFmModuleTest {
                 url.contains("/stats/user/ardo/recordings") -> """
                     { "payload": { "recordings": [{ "track_name": "Weird Fishes", "artist_name": "Radiohead", "recording_mbid": "rec-seed" }] } }
                 """.trimIndent()
-                url.contains("/1/artist/art-1") -> """
-                    {
-                      "similar_artists": { "artists": [{ "name": "Thom Yorke", "artist_mbid": "art-3" }] },
-                      "popular_recordings": [{ "recording_name": "Reckoner", "artist_name": "Radiohead", "recording_mbid": "rec-3" }]
-                    }
+                url.contains("/similar-artists/json") -> """
+                    [
+                      { "name": "Thom Yorke", "artist_mbid": "art-3" }
+                    ]
                 """.trimIndent()
-                url.contains("/1/artist/art-3") -> """
+                url.contains("/similar-recordings/json") -> """
+                    [
+                      { "recording_mbid": "rec-sim-1", "recording_name": "Nude", "artist_credit_name": "Radiohead", "release_name": "In Rainbows" },
+                      { "recording_mbid": "rec-sim-2", "recording_name": "Roads", "artist_credit_name": "Portishead", "release_name": "Dummy" },
+                      { "recording_mbid": "rec-sim-3", "recording_name": "Teardrop", "artist_credit_name": "Massive Attack", "release_name": "Mezzanine" },
+                      { "recording_mbid": "rec-sim-4", "recording_name": "Glory Box", "artist_credit_name": "Portishead", "release_name": "Dummy" }
+                    ]
+                """.trimIndent()
+                url.contains("/popularity/top-recordings-for-artist/") -> """
+                    [
+                      { "recording_name": "Dawn Chorus", "artist_name": "Thom Yorke", "recording_mbid": "rec-4", "length": 323000 }
+                    ]
+                """.trimIndent()
+                url.contains("musicbrainz.org/ws/2/recording/") -> """
                     {
-                      "popular_recordings": [{ "recording_name": "Dawn Chorus", "artist_name": "Thom Yorke", "recording_mbid": "rec-4" }]
+                      "recordings": [
+                        { "id": "rec-4", "title": "Dawn Chorus", "length": 323000 }
+                      ]
                     }
                 """.trimIndent()
                 url.contains("musicbrainz.org/ws/2/artist/") -> """{ "tags": [{ "name": "alternative", "count": 5 }] }"""
@@ -373,5 +387,72 @@ class TasteFmModuleTest {
         assertTrue("Expected non-empty recommendations over BridgedModule", recs.isNotEmpty())
 
         bridged.close()
+    }
+
+    @Test
+    fun `listenbrainz derives topStats and shelves from recent listens when stats return 204`() = runBlocking {
+        val host = object : ModuleHost {
+            override val storage: ModuleStorage = FakeStorage()
+            override val folder: File = File(System.getProperty("java.io.tmpdir"), "tastefm-204-test")
+            override fun log(message: String) {}
+            override fun http(request: HttpRequest): HttpResponse {
+                val url = request.url
+                return when {
+                    "/stats/user/" in url || "/cf/recommendation/" in url ->
+                        HttpResponse(code = 204, body = ByteArray(0))
+                    "/user/Ardowo/listens" in url -> HttpResponse(
+                        code = 200,
+                        body = """
+                            {
+                              "payload": {
+                                "listens": [
+                                  { "listened_at": 1796834384, "track_metadata": { "artist_name": "Laufey", "track_name": "From the Start", "additional_info": { "lastfm_artist_mbid": "art-laufey" } } },
+                                  { "listened_at": 1796834000, "track_metadata": { "artist_name": "Laufey", "track_name": "From the Start", "additional_info": { "lastfm_artist_mbid": "art-laufey" } } },
+                                  { "listened_at": 1796833000, "track_metadata": { "artist_name": "Laufey", "track_name": "Promise", "additional_info": { "lastfm_artist_mbid": "art-laufey" } } },
+                                  { "listened_at": 1796832000, "track_metadata": { "artist_name": "Radiohead", "track_name": "Weird Fishes" } },
+                                  { "listened_at": 1796831000, "track_metadata": { "artist_name": "Ghen", "track_name": "Mensagem de Amor" } }
+                                ]
+                              }
+                            }
+                        """.trimIndent().toByteArray(Charsets.UTF_8),
+                    )
+                    "/similar-artists/json" in url -> HttpResponse(
+                        code = 200,
+                        body = """[{"name":"dodie","artist_mbid":"art-dodie"},{"name":"Lizzy McAlpine","artist_mbid":"art-lizzy"}]""".toByteArray(Charsets.UTF_8),
+                    )
+                    "/popularity/top-recordings-for-artist/" in url -> HttpResponse(
+                        code = 200,
+                        body = """[
+                            {"recording_name":"She","artist_name":"dodie","recording_mbid":"r1","tags":[{"tag":"indie pop","count":2}]},
+                            {"recording_name":"ceilings","artist_name":"Lizzy McAlpine","recording_mbid":"r2","tags":[{"tag":"indie folk","count":2}]},
+                            {"recording_name":"From the Start","artist_name":"Laufey","recording_mbid":"r3","tags":[{"tag":"bossa nova","count":2}]},
+                            {"recording_name":"Promise","artist_name":"Laufey","recording_mbid":"r4","tags":[{"tag":"bossa nova","count":2}]}
+                        ]""".toByteArray(Charsets.UTF_8),
+                    )
+                    "musicbrainz.org/ws/2/artist/" in url -> HttpResponse(
+                        code = 200,
+                        body = """{"tags":[{"name":"jazz pop","count":4}]}""".toByteArray(Charsets.UTF_8),
+                    )
+                    else -> HttpResponse(code = 200, body = "{}".toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+
+        val module = TasteFmModule()
+        module.attach(host)
+        module.onFields(
+            mapOf(
+                TasteFmModule.FIELD_SERVICE to TasteService.LISTENBRAINZ.id,
+                TasteFmModule.FIELD_USERNAME to "Ardowo",
+                TasteFmModule.FIELD_API_KEY to "sample-token",
+            ),
+        )
+
+        val stats = module.topStats("short_term", 5)
+        assertEquals("From the Start", stats.topTracks.first().title)
+        assertEquals("Laufey", stats.topArtists.first().name)
+
+        val shelves = module.personalizedShelves()
+        assertTrue("Expected non-empty shelves even when LB stats return 204", shelves.isNotEmpty())
     }
 }
