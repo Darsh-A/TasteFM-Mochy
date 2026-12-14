@@ -5,32 +5,45 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Filters out gated music categories (by default: lo-fi, sleep, ambient noise, meditation, study beats)
- * from both recommendation seeds and recommendation/home outputs so they are not suggested on Home or Queue.
+ * and user-blocked words/tags from both recommendation seeds and recommendation/home outputs.
  */
 class MusicGateFilter(
     val enabled: Boolean = true,
     val gateTopStatsAndShelves: Boolean = true,
     customTagsRaw: String = "",
+    mutedArtistsRaw: String = "",
 ) {
-    val customTags: Set<String> = customTagsRaw
+    val customTags: Set<String> = parseCommaSet(customTagsRaw)
+    val mutedArtists: Set<String> = parseCommaSet(mutedArtistsRaw)
+
+    private val effectiveTags: Set<String> = DefaultGatedTags + customTags
+
+    private fun parseCommaSet(raw: String): Set<String> = raw
         .split(',', ';', '\n')
         .map { it.trim().lowercase() }
         .filter { it.isNotEmpty() }
         .toSet()
 
-    private val effectiveTags: Set<String> = DefaultGatedTags + customTags
+    fun isMutedArtist(artist: String): Boolean {
+        if (mutedArtists.isEmpty()) return false
+        val normalized = artist.trim().lowercase()
+        if (normalized.isEmpty()) return false
+        return normalized in mutedArtists || mutedArtists.any { containsPhrase(normalized, it) }
+    }
 
     fun isGatedByMetadata(title: String, artist: String, album: String? = null): Boolean {
-        if (!enabled) return false
+        if (isMutedArtist(artist)) return true
+        if (!enabled && customTags.isEmpty()) return false
         val fields = listOfNotNull(title, artist, album)
             .map { it.trim().lowercase() }
             .filter { it.isNotEmpty() }
 
         for (text in fields) {
-            if (DefaultMetadataPhrases.any { phrase -> containsPhrase(text, phrase) }) {
+            if (enabled && DefaultMetadataPhrases.any { phrase -> containsPhrase(text, phrase) }) {
                 return true
             }
             if (customTags.any { tag -> containsPhrase(text, tag) }) {
@@ -41,10 +54,11 @@ class MusicGateFilter(
     }
 
     fun isGatedByTags(tags: List<TasteTag>): Boolean {
-        if (!enabled || tags.isEmpty()) return false
+        if ((!enabled && customTags.isEmpty()) || tags.isEmpty()) return false
+        val active = if (enabled) effectiveTags else customTags
         tags.forEachIndexed { index, tag ->
             val normalized = tag.name.trim().lowercase()
-            if (normalized in effectiveTags) {
+            if (normalized in active) {
                 if (tag.count >= MIN_TAG_WEIGHT || (tag.count == 0 && index < 3)) {
                     return true
                 }
@@ -58,35 +72,70 @@ class MusicGateFilter(
         provider: TasteProvider,
         maxResults: Int = tracks.size,
     ): List<TasteTrack> {
-        if (!enabled || tracks.isEmpty()) return tracks.take(maxResults)
+        val noTagRules = !enabled && customTags.isEmpty()
+        if (noTagRules && mutedArtists.isEmpty()) return tracks.take(maxResults)
+        if (tracks.isEmpty()) return emptyList()
 
-        val preFiltered = tracks.filterNot { isGatedByMetadata(it.title, it.artist, it.album) }
-        if (preFiltered.isEmpty()) return emptyList()
+        // 1. Instant zero-network filter on muted artists, metadata phrases, and inline tags
+        val metaClean = tracks.filterNot { track ->
+            isGatedByMetadata(track.title, track.artist, track.album) ||
+                (!noTagRules && track.tags.isNotEmpty() && isGatedByTags(track.tags))
+        }
+        if (metaClean.isEmpty() || noTagRules) return metaClean.take(maxResults)
 
-        val gate = Semaphore(3)
-        val checked = coroutineScope {
-            preFiltered.map { track ->
-                async {
-                    if (track.tags.isNotEmpty() && isGatedByTags(track.tags)) {
-                        null
-                    } else {
-                        val gated = gate.withPermit {
-                            // Check artist tags first (heavily cached per artist, saves ~60% of API calls)
-                            val artistGated = isGatedByTags(provider.getArtistTags(track.artist, track.artistMbid))
-                            if (artistGated) {
-                                true
-                            } else if (track.tags.isNotEmpty()) {
-                                false
-                            } else {
-                                isGatedByTags(provider.getTrackTags(track.artist, track.title, track.recordingMbid))
-                            }
+        // 2. Batch enrich remaining tracks (on ListenBrainz resolves up to 50 MBIDs in 1-2 GET calls
+        //    and warms artistTagCache & trackTagCache at the same time)
+        val enriched = withTimeoutOrNull(ENRICH_BUDGET_MS) {
+            provider.batchEnrichTracks(metaClean)
+        } ?: metaClean
+
+        val afterEnrich = enriched.filterNot { it.tags.isNotEmpty() && isGatedByTags(it.tags) }
+        if (afterEnrich.isEmpty()) return emptyList()
+
+        // 3. Check unique artist tags once per artist (even if track.tags has non-gated tags, since artist might be lofi/sleep)
+        val uniqueArtistsToCheck = afterEnrich
+            .asSequence()
+            .distinctBy { it.artist.trim().lowercase() }
+            .take(MAX_ARTIST_TAG_CHECKS)
+            .map { it.artist to it.artistMbid }
+            .toList()
+
+        val artistGatedMap = HashMap<String, Boolean>()
+        if (uniqueArtistsToCheck.isNotEmpty()) {
+            val gate = Semaphore(4)
+            withTimeoutOrNull(ARTIST_GATE_BUDGET_MS) {
+                coroutineScope {
+                    uniqueArtistsToCheck.map { (name, mbid) ->
+                        async {
+                            val tags = gate.withPermit { provider.getArtistTags(name, mbid) }
+                            name.trim().lowercase() to isGatedByTags(tags)
                         }
-                        if (gated) null else track
+                    }.awaitAll()
+                }
+            }?.forEach { (key, gated) -> artistGatedMap[key] = gated }
+        }
+
+        // 4. Keep non-gated tracks; only run unbatched track tag lookups on fast Audioscrobbler APIs
+        val trackGate = Semaphore(3)
+        val checkIndividualTrackTags = provider.service != TasteService.LISTENBRAINZ
+        val finalTracks = coroutineScope {
+            afterEnrich.map { track ->
+                async {
+                    if (artistGatedMap[track.artist.trim().lowercase()] == true) {
+                        return@async null
                     }
+                    if (track.tags.isNotEmpty() || !checkIndividualTrackTags) {
+                        return@async track
+                    }
+                    val trackTags = withTimeoutOrNull(TRACK_TAG_TIMEOUT_MS) {
+                        trackGate.withPermit { provider.getTrackTags(track.artist, track.title, track.recordingMbid) }
+                    }.orEmpty()
+                    if (isGatedByTags(trackTags)) null else track
                 }
             }.awaitAll()
         }
-        return checked.filterNotNull().take(maxResults)
+
+        return finalTracks.filterNotNull().take(maxResults)
     }
 
     suspend fun filterArtists(
@@ -94,20 +143,23 @@ class MusicGateFilter(
         provider: TasteProvider,
         maxResults: Int = artists.size,
     ): List<TasteArtist> {
-        if (!enabled || artists.isEmpty()) return artists.take(maxResults)
+        val noTagRules = !enabled && customTags.isEmpty()
+        if ((noTagRules && mutedArtists.isEmpty()) || artists.isEmpty()) return artists.take(maxResults)
 
         val preFiltered = artists.filterNot { isGatedByMetadata(title = "", artist = it.name) }
-        if (preFiltered.isEmpty()) return emptyList()
+        if (preFiltered.isEmpty() || noTagRules) return preFiltered.take(maxResults)
 
         val gate = Semaphore(4)
-        val checked = coroutineScope {
-            preFiltered.map { artist ->
-                async {
-                    val tags = gate.withPermit { provider.getArtistTags(artist.name, artist.mbid) }
-                    if (isGatedByTags(tags)) null else artist
-                }
-            }.awaitAll()
-        }
+        val checked = withTimeoutOrNull(ARTIST_GATE_BUDGET_MS) {
+            coroutineScope {
+                preFiltered.map { artist ->
+                    async {
+                        val tags = gate.withPermit { provider.getArtistTags(artist.name, artist.mbid) }
+                        if (isGatedByTags(tags)) null else artist
+                    }
+                }.awaitAll()
+            }
+        } ?: preFiltered
         return checked.filterNotNull().take(maxResults)
     }
 
@@ -120,6 +172,10 @@ class MusicGateFilter(
 
     companion object {
         const val MIN_TAG_WEIGHT = 20
+        private const val MAX_ARTIST_TAG_CHECKS = 10
+        private const val ENRICH_BUDGET_MS = 3_000L
+        private const val ARTIST_GATE_BUDGET_MS = 3_500L
+        private const val TRACK_TAG_TIMEOUT_MS = 2_000L
 
         val DefaultGatedTags = setOf(
             "lofi", "lo-fi", "lo fi", "chillhop", "lofi hip hop", "lofi hip-hop",

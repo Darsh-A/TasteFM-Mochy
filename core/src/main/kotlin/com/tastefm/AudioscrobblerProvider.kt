@@ -2,6 +2,9 @@ package com.tastefm
 
 import com.mochyy.mochymusic.module.HttpRequest
 import com.mochyy.mochymusic.module.ModuleHost
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -29,8 +32,12 @@ class AudioscrobblerProvider(
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val trackTagCache = ConcurrentHashMap<String, List<TasteTag>>()
     private val artistTagCache = ConcurrentHashMap<String, List<TasteTag>>()
-    private val responseCache = ConcurrentHashMap<String, Pair<Long, JsonObject>>()
-    private val requestGate = Semaphore(3)
+    private val httpCache = CoalescingHttpCache<JsonObject>(
+        maxEntries = 192,
+        positiveTtlMs = 180_000L,
+        negativeTtlMs = 45_000L,
+    )
+    private val requestGate = Semaphore(4)
 
     @Volatile
     private var apiKey: String = ""
@@ -47,7 +54,7 @@ class AudioscrobblerProvider(
     override fun clearCaches() {
         trackTagCache.clear()
         artistTagCache.clear()
-        responseCache.clear()
+        httpCache.clear()
     }
 
     override suspend fun getUserProfile(username: String): TasteUserProfile? {
@@ -173,6 +180,49 @@ class AudioscrobblerProvider(
         return tags
     }
 
+    override suspend fun getLovedTracks(username: String, limit: Int): List<TasteTrack> {
+        val root = call(
+            "user.getlovedtracks",
+            mapOf("user" to username, "limit" to limit.coerceIn(1, 50).toString()),
+        ) ?: return emptyList()
+        val items = root["lovedtracks"]?.asObj()?.get("track")?.asList() ?: return emptyList()
+        return items.mapNotNull { parseTrack(it) }
+    }
+
+    override suspend fun getTracksByTags(
+        tags: List<String>,
+        popBegin: Int,
+        popEnd: Int,
+        limit: Int,
+    ): List<TasteTrack> {
+        val cleaned = tags.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().take(3)
+        if (cleaned.isEmpty()) return emptyList()
+        val page = if (popBegin < 35) "2" else "1"
+        val perTagLimit = ((limit / cleaned.size) + 4).coerceIn(5, 16)
+        val perTagLists = coroutineScope {
+            cleaned.map { tag ->
+                async {
+                    val root = call(
+                        "tag.gettoptracks",
+                        mapOf("tag" to tag, "limit" to perTagLimit.toString(), "page" to page),
+                    )
+                    val items = root?.get("tracks")?.asObj()?.get("track")?.asList().orEmpty()
+                    items.mapNotNull { el ->
+                        parseTrack(el)?.copy(tags = listOf(TasteTag(tag, 80)))
+                    }
+                }
+            }.awaitAll()
+        }
+        val interleaved = mutableListOf<TasteTrack>()
+        val maxLen = perTagLists.maxOfOrNull { it.size } ?: 0
+        for (i in 0 until maxLen) {
+            for (list in perTagLists) {
+                list.getOrNull(i)?.let { interleaved += it }
+            }
+        }
+        return interleaved.distinctBy { "${it.artist.lowercase()}|${it.title.lowercase()}" }.take(limit)
+    }
+
     override suspend fun getChartTopTracks(limit: Int): List<TasteTrack> {
         val root = call("chart.gettoptracks", mapOf("limit" to limit.toString())) ?: return emptyList()
         val items = root["tracks"]?.asObj()?.get("track")?.asList() ?: return emptyList()
@@ -196,53 +246,49 @@ class AudioscrobblerProvider(
             }
         }
         val cacheKey = "$method|$query"
-        val now = System.currentTimeMillis()
-        responseCache[cacheKey]?.let { (ts, cached) ->
-            if (now - ts < RESPONSE_CACHE_TTL_MS) return cached
-        }
-        repeat(2) { attempt ->
-            val response = requestGate.withPermit {
-                runCatching {
-                    host.http(HttpRequest(url = apiBaseUrl + query, method = "GET"))
-                }.getOrElse { err ->
-                    lastError = "HTTP error ($method): ${err.message}"
-                    host.log("${service.label} ${lastError}")
-                    return null
+        return httpCache.getOrFetch(cacheKey) {
+            repeat(2) { attempt ->
+                val response = requestGate.withPermit {
+                    runCatching {
+                        host.http(HttpRequest(url = apiBaseUrl + query, method = "GET"))
+                    }.getOrElse { err ->
+                        lastError = "HTTP error ($method): ${err.message}"
+                        host.log("${service.label} ${lastError}")
+                        return@getOrFetch null
+                    }
                 }
-            }
-            if (response.code == 429 && attempt == 0) {
-                delay(450)
-                return@repeat
-            }
-            if (!response.ok) {
-                val apiMsg = runCatching {
-                    json.parseToJsonElement(response.text).jsonObject.str("message")
-                }.getOrNull()
-                lastError = "HTTP ${response.code} ($method)${apiMsg?.let { ": $it" }.orEmpty()}"
-                host.log("${service.label} $lastError")
-                return null
-            }
-            val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: run {
-                lastError = "Invalid JSON from ${service.label} ($method)"
-                return null
-            }
-            if (root.containsKey("error")) {
-                val errCode = root["error"]?.jsonPrimitive?.intOrNull
-                if (errCode == 29 && attempt == 0) {
+                if (response.code == 429 && attempt == 0) {
                     delay(450)
                     return@repeat
                 }
-                val msg = root.str("message") ?: "${service.label} error ${root["error"]}"
-                lastError = "${service.label} error ${errCode ?: ""}: $msg".trim()
-                host.log("${service.label} API error ($method): $msg")
-                return null
+                if (!response.ok) {
+                    val apiMsg = runCatching {
+                        json.parseToJsonElement(response.text).jsonObject.str("message")
+                    }.getOrNull()
+                    lastError = "HTTP ${response.code} ($method)${apiMsg?.let { ": $it" }.orEmpty()}"
+                    host.log("${service.label} $lastError")
+                    return@getOrFetch null
+                }
+                val root = runCatching { json.parseToJsonElement(response.text).jsonObject }.getOrNull() ?: run {
+                    lastError = "Invalid JSON from ${service.label} ($method)"
+                    return@getOrFetch null
+                }
+                if (root.containsKey("error")) {
+                    val errCode = root["error"]?.jsonPrimitive?.intOrNull
+                    if (errCode == 29 && attempt == 0) {
+                        delay(450)
+                        return@repeat
+                    }
+                    val msg = root.str("message") ?: "${service.label} error ${root["error"]}"
+                    lastError = "${service.label} error ${errCode ?: ""}: $msg".trim()
+                    host.log("${service.label} API error ($method): $msg")
+                    return@getOrFetch null
+                }
+                lastError = null
+                return@getOrFetch root
             }
-            lastError = null
-            if (responseCache.size >= MAX_RESPONSE_CACHE) responseCache.clear()
-            responseCache[cacheKey] = now to root
-            return root
+            null
         }
-        return null
     }
 
     private fun parseTrack(element: JsonElement, fallbackArtist: String? = null): TasteTrack? {
@@ -318,7 +364,5 @@ class AudioscrobblerProvider(
         const val DEFAULT_LASTFM_BASE = "https://ws.audioscrobbler.com/2.0/"
         const val DEFAULT_LIBREFM_BASE = "https://libre.fm/2.0/"
         private const val MAX_TAG_CACHE = 512
-        private const val MAX_RESPONSE_CACHE = 128
-        private const val RESPONSE_CACHE_TTL_MS = 120_000L
     }
 }

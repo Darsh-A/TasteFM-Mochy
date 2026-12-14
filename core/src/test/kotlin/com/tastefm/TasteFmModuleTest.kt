@@ -177,12 +177,13 @@ class TasteFmModuleTest {
         val shelves = module.personalizedShelves()
         assertTrue(shelves.isNotEmpty())
         val forYou = shelves.first { it.id == "tfm_for_you" }
-        assertEquals(listOf("Everything In Its Right Place"), forYou.tracks.map { it.title })
+        assertTrue("Expected clean CF track in Picked For You", forYou.tracks.any { it.title == "Everything In Its Right Place" })
+        assertTrue("Expected lofi track to be gated out across all shelves", shelves.flatMap { it.tracks }.none { it.title == "Cozy Rain Lofi" })
 
-        // Disable gate -> Cozy Rain Lofi is included
+        // Disable gate -> Cozy Rain Lofi is allowed in
         module.onFields(mapOf(TasteFmModule.FIELD_GATE_LOFI_SLEEP to "false"))
         val ungatedShelves = module.personalizedShelves()
-        assertEquals(2, ungatedShelves.first { it.id == "tfm_for_you" }.tracks.size)
+        assertTrue("Expected ungated shelves to allow Cozy Rain Lofi", ungatedShelves.flatMap { it.tracks }.any { it.title == "Cozy Rain Lofi" })
     }
 
     @Test
@@ -254,15 +255,17 @@ class TasteFmModuleTest {
             provider = fakeProvider,
             username = "ardo",
             gateFilter = MusicGateFilter(enabled = true),
+            config = AlgorithmConfig(chronotype = Chronotype.STANDARD),
             currentHour = 23,
+            isWeekend = false,
             zoneId = java.time.ZoneOffset.UTC,
             toIntegrationTrack = { t ->
                 com.mochyy.mochymusic.module.IntegrationTrack(title = t.title, artist = t.artist)
             },
         )
 
-        assertTrue(shelves.any { it.id == "tfm_tod_late_night" && it.title == "Late Night Rotation" })
-        assertTrue(shelves.any { it.id == "tfm_genre_electronic" && it.title == "Electronic Mix" })
+        assertTrue(shelves.any { it.id == "tfm_tod_night" && it.title == "Night Unwind" })
+        assertTrue(shelves.any { it.id == "tfm_focus" && it.title == "Electronic Mix" })
         val allTitles = shelves.flatMap { s -> s.tracks.map { "${it.artist}|${it.title}" } }
         assertEquals(allTitles.size, allTitles.distinct().size)
     }
@@ -311,6 +314,7 @@ class TasteFmModuleTest {
         val side = com.mochyy.mochymusic.module.bridge.ModuleSide()
         val bridged = com.mochyy.mochymusic.module.bridge.BridgedModule.open(side, "com.tastefm.TasteFmModule")
         assertTrue(bridged.supportsServiceIntegration)
+        assertEquals(TasteFmModule.ICON_URL, bridged.icon)
         assertTrue(IntegrationCapability.MadeForYou in bridged.integrationCapabilities)
         assertTrue(IntegrationCapability.Recommendations in bridged.integrationCapabilities)
 
@@ -454,5 +458,239 @@ class TasteFmModuleTest {
 
         val shelves = module.personalizedShelves()
         assertTrue("Expected non-empty shelves even when LB stats return 204", shelves.isNotEmpty())
+    }
+
+    @Test
+    fun `tunable discovery mode, instagram keyword boost, and universal time-of-day vibe work as expected`() = runBlocking {
+        val fakeProvider = object : TasteProvider {
+            override val service = TasteService.LISTENBRAINZ
+            override fun configure(username: String, apiKey: String) {}
+            override fun clearCaches() {}
+            override suspend fun getUserProfile(username: String) = null
+            override suspend fun getTopTracks(username: String, timeRange: String, limit: Int) = listOf(
+                TasteTrack("Overplayed Hit", "Known Artist"),
+            )
+            override suspend fun getTopArtists(username: String, timeRange: String, limit: Int) = listOf(
+                TasteArtist("Known Artist", mbid = "ka-1"),
+            )
+            override suspend fun getRecentTracks(username: String, limit: Int) = listOf(
+                TasteTrack("Overplayed Hit", "Known Artist"),
+                TasteTrack("Another Old One", "Known Artist"),
+            )
+            override suspend fun getPersonalizedRecommendations(username: String, limit: Int) = listOf(
+                TasteTrack("Overplayed Hit", "Known Artist"),
+                TasteTrack("Familiar Echo", "Known Artist"),
+            )
+            override suspend fun getSimilarTracks(artist: String, track: String, mbid: String?, limit: Int) = listOf(
+                TasteTrack("Neon Pulse", "Fresh Synth Act", tags = listOf(TasteTag("synthpop", 90)), popularityPercent = 28.0),
+                TasteTrack("Old Comfort", "Known Artist", tags = listOf(TasteTag("pop", 90)), popularityPercent = 92.0),
+            )
+            override suspend fun getSimilarArtists(artist: String, mbid: String?, limit: Int) = listOf(
+                TasteArtist("Fresh Synth Act"),
+                TasteArtist("Undiscovered Dream"),
+            )
+            override suspend fun getArtistTopTracks(artist: String, mbid: String?, limit: Int) = when (artist) {
+                "Fresh Synth Act" -> listOf(
+                    TasteTrack("Starlight Arcade", "Fresh Synth Act", tags = listOf(TasteTag("synthpop", 95)), popularityPercent = 22.0),
+                )
+                "Undiscovered Dream" -> listOf(
+                    TasteTrack("Haze Mirror", "Undiscovered Dream", tags = listOf(TasteTag("dream pop", 88)), popularityPercent = 18.0),
+                )
+                else -> emptyList()
+            }
+            override suspend fun getTracksByTags(tags: List<String>, popBegin: Int, popEnd: Int, limit: Int): List<TasteTrack> =
+                tags.flatMap { tag ->
+                    when (tag) {
+                        "city pop" -> listOf(
+                            TasteTrack("Tokyo Expressway", "New City Artist", tags = listOf(TasteTag("city pop", 95)), popularityPercent = 30.0),
+                            TasteTrack("Blocked Lofi Song", "Lo-Fi Maker", tags = listOf(TasteTag("lofi", 95), TasteTag("city pop", 50))),
+                        )
+                        "funk", "alt-pop", "indie rock", "electropop", "nu-disco", "pop" -> listOf(
+                            TasteTrack("Afternoon Groove", "Sunny Funk Band", tags = listOf(TasteTag("funk", 90))),
+                            TasteTrack("Midday Spark", "Crisp Indie Act", tags = listOf(TasteTag("alt-pop", 85))),
+                            TasteTrack("Solar Beat", "Electro Collective", tags = listOf(TasteTag("electropop", 85))),
+                        )
+                        else -> emptyList()
+                    }
+                }
+            override suspend fun getTrackTags(artist: String, track: String, mbid: String?) = emptyList<TasteTag>()
+            override suspend fun getArtistTags(artist: String, mbid: String?) = listOf(TasteTag("indie", 80))
+        }
+
+        // Pure Discovery + Boosted Word ("city pop") + Universal Afternoon Vibe (even with no afternoon listens!)
+        val config = AlgorithmConfig(
+            discoveryMode = DiscoveryMode.DISCOVERY_ONLY,
+            vibeFocus = VibeFocus.AUTO,
+            todMode = TimeOfDayMode.UNIVERSAL_VIBE,
+            repDecay = RepetitionDecay.FRESH,
+            boostVibesRaw = "city pop",
+        )
+        val shelves = HomeCurator.buildShelves(
+            provider = fakeProvider,
+            username = "ardo",
+            gateFilter = MusicGateFilter(enabled = true),
+            config = config,
+            currentHour = 14,
+            zoneId = java.time.ZoneOffset.UTC,
+            toIntegrationTrack = { com.mochyy.mochymusic.module.IntegrationTrack(title = it.title, artist = it.artist) },
+        )
+
+        val allTracks = shelves.flatMap { it.tracks }
+        assertTrue("Expected boosted 'city pop' shelf", shelves.any { it.id == "tfm_focus" && it.title.contains("City Pop") })
+        assertTrue("Expected Tokyo Expressway in curated picks", allTracks.any { it.title == "Tokyo Expressway" })
+        assertTrue("Lofi track must remain gated even if tagged city pop", allTracks.none { it.title == "Blocked Lofi Song" })
+        assertTrue("Universal Afternoon Momentum shelf must appear without clock listens", shelves.any { it.id == "tfm_tod_afternoon" && it.title == "Afternoon Momentum" })
+        // DISCOVERY_ONLY excludes Overplayed Hit / Known Artist
+        assertTrue("DISCOVERY_ONLY should prioritize unseen artists over Overplayed Hit", shelves.first { it.id == "tfm_for_you" }.tracks.none { it.artist == "Known Artist" })
+    }
+
+    @Test
+    fun `http cache coalesces concurrent requests and caches 204 stats`() = runBlocking {
+        var statsCalls = 0
+        var listensCalls = 0
+        var lbRadioCalls = 0
+        val host = object : ModuleHost {
+            override val storage: ModuleStorage = FakeStorage()
+            override val folder: File = File(System.getProperty("java.io.tmpdir"), "tastefm-cache-test")
+            override fun log(message: String) {}
+            override fun http(request: HttpRequest): HttpResponse {
+                val url = request.url
+                return when {
+                    "/stats/user/" in url || "/cf/recommendation/" in url -> {
+                        statsCalls++
+                        HttpResponse(204, ByteArray(0))
+                    }
+                    "/user/ardo/listens" in url -> {
+                        listensCalls++
+                        HttpResponse(
+                            200,
+                            """{"payload":{"listens":[{"listened_at":1796834384,"track_metadata":{"artist_name":"Laufey","track_name":"From the Start","additional_info":{"recording_mbid":"r1","artist_mbids":["a1"]}}}]}}""".toByteArray(Charsets.UTF_8),
+                        )
+                    }
+                    "/lb-radio/tags" in url -> {
+                        lbRadioCalls++
+                        HttpResponse(
+                            200,
+                            """[{"percent":40.0,"recording_mbid":"rec-lb-1"},{"percent":45.0,"recording_mbid":"rec-lb-2"}]""".toByteArray(Charsets.UTF_8),
+                        )
+                    }
+                    "/metadata/recording/" in url -> HttpResponse(
+                        200,
+                        """{"rec-lb-1":{"recording":{"name":"Fresh Gem","length":210000},"artist":{"name":"New Indie Act","artists":[{"artist_mbid":"a-new"}]},"release":{"name":"EP","caa_release_mbid":"rel-new"},"tag":{"artist":[{"tag":"indie pop","count":3}]}},"rec-lb-2":{"recording":{"name":"Another Gem","length":200000},"artist":{"name":"Second Act","artists":[{"artist_mbid":"a-2"}]},"release":{"name":"LP","caa_release_mbid":"rel-2"},"tag":{"artist":[{"tag":"indie pop","count":2}]}}}""".toByteArray(Charsets.UTF_8),
+                    )
+                    "musicbrainz.org/ws/2/artist/" in url -> HttpResponse(200, """{"tags":[{"name":"indie pop","count":5}]}""".toByteArray(Charsets.UTF_8))
+                    else -> HttpResponse(200, "{}".toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+
+        val module = TasteFmModule()
+        module.attach(host)
+        module.onFields(mapOf(TasteFmModule.FIELD_USERNAME to "ardo"))
+
+        val stats = module.topStats("short_term", 5)
+        assertEquals("Laufey", stats.topArtists.first().name)
+        val shelves = module.personalizedShelves()
+        assertTrue(shelves.isNotEmpty())
+
+        // listens?count=100 from topStats fallback + listens?count=50 from HomeCurator should only be called once each;
+        // stats 204 should be cached negatively so repeated stats calls don't re-hit the network!
+        module.topStats("short_term", 5)
+        assertEquals("All recent listens calls should coalesce into 1 network request", 1, listensCalls)
+        assertTrue("Expected stats 204 responses to be cached", statsCalls <= 3)
+        assertTrue("Expected lb-radio/tags to be used for fast discovery", lbRadioCalls >= 1)
+    }
+
+    @Test
+    fun `sandwich strategy places familiar anchor inside discovery sequence with smooth tag flow`() {
+        val profile = TasteProfile.build(
+            recentTracks = emptyList(),
+            topArtists = listOf(TasteArtist("Known Band")),
+            artistTagsMap = emptyMap(),
+            currentPeriod = DayPeriod.AFTERNOON,
+            zoneId = java.time.ZoneOffset.UTC,
+            gateFilter = MusicGateFilter(enabled = true),
+        )
+        val candidates = listOf(
+            CandidateTrack(TasteTrack("Spark 1", "New Act A", tags = listOf(TasteTag("synthpop", 90))), CandidateSource.BOOSTED_TAG, score = 7.0),
+            CandidateTrack(TasteTrack("Spark 2", "New Act B", tags = listOf(TasteTag("synthpop", 90))), CandidateSource.BOOSTED_TAG, score = 6.6),
+            CandidateTrack(TasteTrack("Trusted Anchor", "Known Band", tags = listOf(TasteTag("synthpop", 90))), CandidateSource.SIMILAR_TRACK, score = 4.5),
+            CandidateTrack(TasteTrack("Spark 3", "New Act C", tags = listOf(TasteTag("indie", 90))), CandidateSource.VIBE_LENS, score = 6.2),
+            CandidateTrack(TasteTrack("Spark 4", "New Act D", tags = listOf(TasteTag("synthpop", 90))), CandidateSource.VIBE_LENS, score = 5.9),
+        )
+
+        val picked = TasteAlgorithm.selectDiverse(
+            scored = candidates,
+            seenTrackKeys = HashSet(),
+            max = 5,
+            maxPerArtist = 1,
+            profile = profile,
+            sandwichFamiliarity = true,
+            discoveryMode = DiscoveryMode.ADVENTUROUS,
+            smoothFlow = true,
+        )
+
+        assertEquals(5, picked.size)
+        // Slot 0 picks highest scoring fresh discovery, slot 1 ("bread") places Known Band anchor!
+        assertEquals("Spark 1", picked[0].title)
+        assertEquals("Trusted Anchor", picked[1].title)
+    }
+
+    @Test
+    fun `5-block chronotype shift, weekend tags, era lens, adaptive novelty, feedback, and muted artists work together`() = runBlocking {
+        // Chronotype Night Owl (-2h) shifts 22:00 (NIGHT) into 20:00 (EVENING)
+        val nightOwlHour = TasteAlgorithm.effectiveHour(22, -2)
+        assertEquals(DayPeriod.EVENING, DayPeriod.fromHour(nightOwlHour))
+        assertEquals(DayPeriod.LATE_NIGHT, DayPeriod.fromHour(1))
+        assertTrue(DayPeriod.MORNING.vibeTagsFor(isWeekend = true) != DayPeriod.MORNING.vibeTagsFor(isWeekend = false))
+
+        // Auto-detect Night Owl when >=40% of timestamps occur between 22:00 and 04:59 UTC
+        val midnightTs = java.time.ZonedDateTime.of(2026, 12, 10, 1, 0, 0, 0, java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        val nightListens = (1..8).map { TasteTrack("Track $it", "Artist $it", playedAtMs = midnightTs) }
+        assertEquals(-2, TasteAlgorithm.detectChronotypeShiftHours(Chronotype.AUTO, nightListens, java.time.ZoneOffset.UTC))
+
+        // Feedback + Muted Artists + Era Preference scoring
+        val profile = TasteProfile.build(
+            recentTracks = listOf(TasteTrack("Session Song", "Session Artist", tags = listOf(TasteTag("alt-pop", 80)))),
+            topArtists = listOf(TasteArtist("Core Artist")),
+            artistTagsMap = emptyMap(),
+            currentPeriod = DayPeriod.AFTERNOON,
+            zoneId = java.time.ZoneOffset.UTC,
+            gateFilter = MusicGateFilter(enabled = true),
+            lovedTracks = listOf(TasteTrack("Beloved", "Loved Artist", tags = listOf(TasteTag("dream pop", 90)))),
+            dislikedTracks = listOf(TasteTrack("Skip This", "Disliked Artist", tags = listOf(TasteTag("dubstep", 90)))),
+        )
+        val cfg = AlgorithmConfig(
+            discoveryMode = DiscoveryMode.BALANCED,
+            eraPreference = EraPreference.RECENT,
+            adaptiveExploration = true,
+        )
+
+        val lovedRecentScore = TasteAlgorithm.scoreCandidate(
+            track = TasteTrack("New Dream", "Loved Artist", releaseYear = 2024, tags = listOf(TasteTag("dream pop", 80))),
+            source = CandidateSource.SIMILAR_ARTIST,
+            profile = profile,
+            config = cfg,
+            activeBoostWords = emptyList(),
+            activeVibeTags = emptySet(),
+            period = DayPeriod.AFTERNOON,
+            isWeekend = true,
+        )
+        val dislikedClassicScore = TasteAlgorithm.scoreCandidate(
+            track = TasteTrack("Old Wub", "Disliked Artist", releaseYear = 1995, tags = listOf(TasteTag("dubstep", 80))),
+            source = CandidateSource.SIMILAR_ARTIST,
+            profile = profile,
+            config = cfg,
+            activeBoostWords = emptyList(),
+            activeVibeTags = emptySet(),
+            period = DayPeriod.NIGHT,
+            isWeekend = false,
+        )
+        assertTrue("Loved + Recent + Afternoon/Weekend must outscore Disliked + Wrong Era", lovedRecentScore > dislikedClassicScore + 6.0)
+
+        // Muted artist gate blocks explicitly muted artist even when Lo-fi/Sleep gate is off
+        val mutedGate = MusicGateFilter(enabled = false, mutedArtistsRaw = "Imagine Dragons")
+        assertTrue(mutedGate.isMutedArtist("Imagine Dragons"))
+        assertFalse(mutedGate.isMutedArtist("Radiohead"))
     }
 }

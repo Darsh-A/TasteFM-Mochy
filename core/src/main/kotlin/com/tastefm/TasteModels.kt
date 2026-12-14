@@ -31,6 +31,8 @@ data class TasteTrack(
     val recordingMbid: String? = null,
     val artistMbid: String? = null,
     val tags: List<TasteTag> = emptyList(),
+    val popularityPercent: Double? = null,
+    val releaseYear: Int? = null,
 )
 
 data class TasteArtist(
@@ -66,5 +68,14 @@ interface TasteProvider {
 
     suspend fun getTrackTags(artist: String, track: String, mbid: String? = null): List<TasteTag>
     suspend fun getArtistTags(artist: String, mbid: String? = null): List<TasteTag>
+    suspend fun getTracksByTags(
+        tags: List<String>,
+        popBegin: Int = 15,
+        popEnd: Int = 85,
+        limit: Int = 16,
+    ): List<TasteTrack> = emptyList()
+    suspend fun batchEnrichTracks(tracks: List<TasteTrack>): List<TasteTrack> = tracks
+    suspend fun getLovedTracks(username: String, limit: Int = 20): List<TasteTrack> = emptyList()
+    suspend fun getDislikedTracks(username: String, limit: Int = 25): List<TasteTrack> = emptyList()
     suspend fun getChartTopTracks(limit: Int = 20): List<TasteTrack> = emptyList()
 }
