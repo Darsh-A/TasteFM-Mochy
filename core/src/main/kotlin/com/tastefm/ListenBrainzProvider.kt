@@ -47,7 +47,7 @@ class ListenBrainzProvider(
         negativeTtlMs = 75_000L,
     )
     private val requestGate = Semaphore(4)
-    private val mbGate = Semaphore(2)
+    private val mbGate = Semaphore(1)
 
     @Volatile
     private var userToken: String = ""
@@ -396,10 +396,59 @@ class ListenBrainzProvider(
         return tags
     }
 
+    override suspend fun getArtistTagsBatch(artists: List<TasteArtist>): Map<String, List<TasteTag>> {
+        if (artists.isEmpty()) return emptyMap()
+        val result = HashMap<String, List<TasteTag>>()
+        val missingMbids = LinkedHashMap<String, String>()
+        for (artist in artists) {
+            val key = artist.name.trim().lowercase()
+            val cached = artistTagCache[key]
+            if (cached != null) {
+                result[key] = cached
+            } else {
+                val mbid = artist.mbid?.trim()?.takeIf { it.isNotEmpty() }
+                if (mbid != null) missingMbids.putIfAbsent(mbid, key)
+            }
+        }
+        if (missingMbids.isEmpty()) return result
+
+        coroutineScope {
+            missingMbids.keys.chunked(20).map { chunk ->
+                async {
+                    val joined = chunk.joinToString(",")
+                    val arr = getJsonArray("$apiBaseUrl/1/metadata/artist/?artist_mbids=$joined&inc=tag", ttlMs = STATIC_CACHE_TTL_MS)
+                    arr.orEmpty().forEach { el ->
+                        val obj = el.asObj() ?: return@forEach
+                        val mbid = obj.str("artist_mbid") ?: obj.str("mbid")
+                        val name = obj.str("name")?.trim()?.lowercase()
+                        val tags = parseInlineTags(obj["tag"]?.asObj()?.get("artist")?.asList())
+                        val key = name ?: mbid?.let { missingMbids[it] } ?: return@forEach
+                        if (artistTagCache.size >= MAX_TAG_CACHE) artistTagCache.clear()
+                        artistTagCache[key] = tags
+                        missingMbids[mbid]?.let { requestedKey ->
+                            artistTagCache[requestedKey] = tags
+                            result[requestedKey] = tags
+                        }
+                        result[key] = tags
+                    }
+                }
+            }.awaitAll()
+        }
+        return result
+    }
+
     override suspend fun getArtistTags(artist: String, mbid: String?): List<TasteTag> {
         val key = artist.trim().lowercase()
         artistTagCache[key]?.let { return it }
+        if (!mbid.isNullOrBlank()) {
+            val batched = getArtistTagsBatch(listOf(TasteArtist(artist, mbid = mbid)))
+            batched[key]?.let { return it }
+        }
         val resolvedMbid = mbid ?: resolveArtistMbid(artist) ?: return emptyList()
+        if (mbid.isNullOrBlank()) {
+            val batched = getArtistTagsBatch(listOf(TasteArtist(artist, mbid = resolvedMbid)))
+            batched[key]?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
         val root = withTimeoutOrNull(MB_TIMEOUT_MS) {
             getJson("$mbBaseUrl/artist/$resolvedMbid?inc=tags&fmt=json", ttlMs = STATIC_CACHE_TTL_MS, isMusicBrainz = true)
         } ?: return emptyList()
@@ -541,16 +590,14 @@ class ListenBrainzProvider(
 
     private suspend fun resolveArtistMbid(artist: String): String? {
         val key = artist.trim().lowercase()
-        artistMbidCache[key]?.let { cached ->
-            return cached.takeIf { it.isNotEmpty() }
-        }
+        artistMbidCache[key]?.let { return it }
         val root = withTimeoutOrNull(MB_TIMEOUT_MS) {
             getJson("$mbBaseUrl/artist/?query=${encode("artist:\"$artist\"")}&fmt=json&limit=1", ttlMs = STATIC_CACHE_TTL_MS, isMusicBrainz = true)
         } ?: return null
-        val mbid = root["artists"]?.asList()?.firstOrNull()?.asObj()?.str("id").orEmpty()
+        val mbid = root["artists"]?.asList()?.firstOrNull()?.asObj()?.str("id") ?: return null
         if (artistMbidCache.size >= MAX_TAG_CACHE) artistMbidCache.clear()
         artistMbidCache[key] = mbid
-        return mbid.takeIf { it.isNotEmpty() }
+        return mbid
     }
 
     private suspend fun getJson(
@@ -614,7 +661,7 @@ class ListenBrainzProvider(
         const val DEFAULT_LB_API_BASE = "https://api.listenbrainz.org"
         const val DEFAULT_LB_LABS_BASE = "https://labs.api.listenbrainz.org"
         const val DEFAULT_MB_API_BASE = "https://musicbrainz.org/ws/2"
-        private const val USER_AGENT = "TasteFM/2.0.0 (https://github.com/Darsh-A/TasteFM-Mochy)"
+        private const val USER_AGENT = "TasteFM/2.0.1 (https://github.com/Darsh-A/TasteFM-Mochy)"
         private const val SIMILAR_RECORDINGS_ALGORITHM =
             "session_based_days_7500_session_300_contribution_5_threshold_15_limit_50_skip_30_top_n_listeners_1000"
         private const val SIMILAR_ARTISTS_ALGORITHM =

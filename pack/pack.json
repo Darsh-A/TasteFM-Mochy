@@ -1,8 +1,8 @@
 {
   "packId": "com.tastefm.pack",
   "name": "TasteFM",
-  "version": "2.0.0",
-  "versionCode": 6,
+  "version": "2.0.1",
+  "versionCode": 7,
   "description": "Tunable recommendation algorithm supporting ListenBrainz, Last.fm, and Libre.fm for Home and Up Next.",
   "author": "TasteFM",
   "moduleApiVersion": 4,

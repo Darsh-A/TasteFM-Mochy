@@ -65,20 +65,29 @@ object HomeCurator {
         val period = DayPeriod.fromHour(effectiveHour)
         val todTags = TasteAlgorithm.activeTodVibeTags(period, isWeekend, config, gateFilter)
 
-        // Gate seed artists + collect their tags in one bounded pass for TasteProfile
+        // Gate seed artists + collect their tags in one fast batch pass for TasteProfile
         val topCleanArtists = gateFilter.filterArtists(shortArtistsRaw, provider, maxResults = 6)
         val artistTagsMap = HashMap<String, List<TasteTag>>()
         if (topCleanArtists.isNotEmpty()) {
-            withTimeoutOrNull(2_500L) {
-                coroutineScope {
-                    topCleanArtists.map { artist ->
-                        async {
-                            normalizeKey(artist.name) to provider.getArtistTags(artist.name, artist.mbid)
-                        }
-                    }.awaitAll()
+            val batched = withTimeoutOrNull(2_500L) {
+                provider.getArtistTagsBatch(topCleanArtists)
+            }.orEmpty()
+            batched.forEach { (key, tags) -> if (tags.isNotEmpty()) artistTagsMap[key] = tags }
+
+            val missingForProfile = topCleanArtists.filter { normalizeKey(it.name) !in artistTagsMap }
+            val maxSingleChecks = if (provider.service == TasteService.LISTENBRAINZ) 2 else missingForProfile.size
+            if (missingForProfile.isNotEmpty() && maxSingleChecks > 0) {
+                withTimeoutOrNull(2_000L) {
+                    coroutineScope {
+                        missingForProfile.take(maxSingleChecks).map { artist ->
+                            async {
+                                normalizeKey(artist.name) to provider.getArtistTags(artist.name, artist.mbid)
+                            }
+                        }.awaitAll()
+                    }
+                }?.forEach { (key, tags) ->
+                    if (tags.isNotEmpty()) artistTagsMap[key] = tags
                 }
-            }?.forEach { (key, tags) ->
-                if (tags.isNotEmpty()) artistTagsMap[key] = tags
             }
         }
 
@@ -278,7 +287,7 @@ object HomeCurator {
             val excludeKnownArtists: Boolean = config.discoveryMode == DiscoveryMode.DISCOVERY_ONLY,
             val sandwichAnchors: Boolean = false,
             val maxPerArtist: Int = 1,
-            val maxTracks: Int = 7,
+            val maxTracks: Int = 5,
         )
 
         val plans = mutableListOf<ShelfPlan>()

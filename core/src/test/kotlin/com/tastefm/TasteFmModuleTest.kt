@@ -693,4 +693,51 @@ class TasteFmModuleTest {
         assertTrue(mutedGate.isMutedArtist("Imagine Dragons"))
         assertFalse(mutedGate.isMutedArtist("Radiohead"))
     }
+
+    @Test
+    fun `listenbrainz batches artist tags in one metadata call without hitting musicbrainz`() = runBlocking {
+        var batchCalls = 0
+        var mbCalls = 0
+        val host = object : ModuleHost {
+            override val storage: ModuleStorage = FakeStorage()
+            override val folder: File = File(System.getProperty("java.io.tmpdir"), "tastefm-batch-artist-test")
+            override fun log(message: String) {}
+            override fun http(request: HttpRequest): HttpResponse {
+                val url = request.url
+                return when {
+                    "/1/metadata/artist/" in url -> {
+                        batchCalls++
+                        HttpResponse(
+                            200,
+                            """
+                                [
+                                  {"artist_mbid":"a-clean","name":"Laufey","tag":{"artist":[{"tag":"bossa nova","count":5}]}},
+                                  {"artist_mbid":"a-lofi","name":"Sleep Beats","tag":{"artist":[{"tag":"lofi","count":10}]}}
+                                ]
+                            """.trimIndent().toByteArray(Charsets.UTF_8),
+                        )
+                    }
+                    "musicbrainz.org" in url -> {
+                        mbCalls++
+                        HttpResponse(503, ByteArray(0))
+                    }
+                    else -> HttpResponse(200, "{}".toByteArray(Charsets.UTF_8))
+                }
+            }
+        }
+
+        val provider = ListenBrainzProvider(hostProvider = { host })
+        val gate = MusicGateFilter(enabled = true)
+        val filtered = gate.filterArtists(
+            artists = listOf(
+                TasteArtist("Laufey", mbid = "a-clean"),
+                TasteArtist("Sleep Beats", mbid = "a-lofi"),
+            ),
+            provider = provider,
+        )
+
+        assertEquals(listOf("Laufey"), filtered.map { it.name })
+        assertEquals(1, batchCalls)
+        assertEquals(0, mbCalls)
+    }
 }

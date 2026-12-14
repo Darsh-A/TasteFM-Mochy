@@ -68,6 +68,7 @@ interface TasteProvider {
 
     suspend fun getTrackTags(artist: String, track: String, mbid: String? = null): List<TasteTag>
     suspend fun getArtistTags(artist: String, mbid: String? = null): List<TasteTag>
+    suspend fun getArtistTagsBatch(artists: List<TasteArtist>): Map<String, List<TasteTag>> = emptyMap()
     suspend fun getTracksByTags(
         tags: List<String>,
         popBegin: Int = 15,

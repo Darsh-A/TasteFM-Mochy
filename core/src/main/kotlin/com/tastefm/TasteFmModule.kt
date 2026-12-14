@@ -43,7 +43,7 @@ class TasteFmModule @JvmOverloads constructor(
     override val info = ModuleInfo(
         id = MODULE_ID,
         name = "TasteFM",
-        version = "2.0.0",
+        version = "2.0.1",
         description = "Tunable recommendation algorithm supporting ListenBrainz, Last.fm & Libre.fm",
         apiVersion = MODULE_API_VERSION,
         sourceUrl = "https://github.com/Darsh-A/TasteFM-Mochy",
@@ -307,6 +307,11 @@ class TasteFmModule @JvmOverloads constructor(
         private set
 
     private val refreshCounter = AtomicLong(0L)
+    private val recCache = CoalescingHttpCache<List<IntegrationTrack>>(
+        maxEntries = 32,
+        positiveTtlMs = 90_000L,
+        negativeTtlMs = 20_000L,
+    )
 
     @Volatile
     private var shelfCacheSignature: String = ""
@@ -399,7 +404,7 @@ class TasteFmModule @JvmOverloads constructor(
         if (!isConfigured()) return IntegrationTopStats(timeRange)
         val user = username.trim()
         val p = provider()
-        val effectiveLimit = limit.coerceAtMost(12)
+        val effectiveLimit = limit.coerceAtMost(8)
         val fetchLimit = if (gateFilter.enabled && gateFilter.gateTopStatsAndShelves) {
             (effectiveLimit + 4).coerceAtMost(20)
         } else {
@@ -507,10 +512,37 @@ class TasteFmModule @JvmOverloads constructor(
         if (!isConfigured()) return emptyList()
         val p = provider()
         val user = username.trim()
+        val effectiveLimit = if (limit <= 15) limit.coerceAtMost(7) else limit
         val zoneId = ZoneId.systemDefault()
         val zonedNow = ZonedDateTime.now(zoneId)
         val rawHour = zonedNow.hour
         val isWeekend = zonedNow.dayOfWeek == DayOfWeek.SATURDAY || zonedNow.dayOfWeek == DayOfWeek.SUNDAY
+        val recCacheKey = "${buildConfigSignature(user, rawHour, isWeekend)}|t=${seedTracks.joinToString(",")}|a=${seedArtists.joinToString(",")}|l=$effectiveLimit"
+
+        return recCache.getOrFetch(recCacheKey) {
+            computeRecommendations(
+                p = p,
+                user = user,
+                seedTracks = seedTracks,
+                seedArtists = seedArtists,
+                effectiveLimit = effectiveLimit,
+                zoneId = zoneId,
+                rawHour = rawHour,
+                isWeekend = isWeekend,
+            )
+        }.orEmpty()
+    }
+
+    private suspend fun computeRecommendations(
+        p: TasteProvider,
+        user: String,
+        seedTracks: List<String>,
+        seedArtists: List<String>,
+        effectiveLimit: Int,
+        zoneId: ZoneId,
+        rawHour: Int,
+        isWeekend: Boolean,
+    ): List<IntegrationTrack> {
         val cleanBoosts = TasteAlgorithm.cleanBoostedWords(algoConfig, gateFilter)
 
         val decodedTracks = seedTracks.mapNotNull { TrackIdCodec.decodeTrackId(it) }.toMutableList()
@@ -648,7 +680,7 @@ class TasteFmModule @JvmOverloads constructor(
         }
         if (uniqueCandidates.isEmpty()) return emptyList()
 
-        val gated = gateFilter.filterTracks(uniqueCandidates, p, maxResults = (limit * 2).coerceAtMost(45))
+        val gated = gateFilter.filterTracks(uniqueCandidates, p, maxResults = (effectiveLimit * 2).coerceAtMost(45))
         if (gated.isEmpty()) return emptyList()
 
         val activeVibeSet = (algoConfig.vibeFocus.tags + todTags).toSet()
@@ -676,7 +708,7 @@ class TasteFmModule @JvmOverloads constructor(
         val picked = TasteAlgorithm.selectDiverse(
             scored = scored,
             seenTrackKeys = HashSet(),
-            max = limit,
+            max = effectiveLimit,
             maxPerArtist = 2,
             excludeKnownArtists = algoConfig.discoveryMode == DiscoveryMode.DISCOVERY_ONLY,
             profile = profile,
@@ -756,6 +788,7 @@ class TasteFmModule @JvmOverloads constructor(
         shelfCacheSignature = ""
         shelfCacheExpiresAt = 0L
         shelfCacheValue = emptyList()
+        recCache.clear()
     }
 
     private fun TasteTrack.toIntegrationTrack(): IntegrationTrack = IntegrationTrack(

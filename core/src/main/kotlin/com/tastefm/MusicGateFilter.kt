@@ -92,23 +92,30 @@ class MusicGateFilter(
         val afterEnrich = enriched.filterNot { it.tags.isNotEmpty() && isGatedByTags(it.tags) }
         if (afterEnrich.isEmpty()) return emptyList()
 
-        // 3. Check unique artist tags once per artist (even if track.tags has non-gated tags, since artist might be lofi/sleep)
-        val uniqueArtistsToCheck = afterEnrich
-            .asSequence()
+        // 3. Batch-fetch artist tags (1 HTTP call on ListenBrainz) + bounded fallback
+        val distinctArtists = afterEnrich
             .distinctBy { it.artist.trim().lowercase() }
-            .take(MAX_ARTIST_TAG_CHECKS)
-            .map { it.artist to it.artistMbid }
-            .toList()
+            .map { TasteArtist(name = it.artist, mbid = it.artistMbid) }
 
         val artistGatedMap = HashMap<String, Boolean>()
-        if (uniqueArtistsToCheck.isNotEmpty()) {
-            val gate = Semaphore(4)
+        val batchedTags = withTimeoutOrNull(ENRICH_BUDGET_MS) {
+            provider.getArtistTagsBatch(distinctArtists)
+        }.orEmpty()
+        batchedTags.forEach { (key, tags) -> artistGatedMap[key] = isGatedByTags(tags) }
+
+        val maxUnbatchedChecks = if (provider.service == TasteService.LISTENBRAINZ) 2 else MAX_ARTIST_TAG_CHECKS
+        val unbatchedArtists = distinctArtists
+            .filter { it.name.trim().lowercase() !in artistGatedMap }
+            .take(maxUnbatchedChecks)
+
+        if (unbatchedArtists.isNotEmpty()) {
+            val gate = Semaphore(3)
             withTimeoutOrNull(ARTIST_GATE_BUDGET_MS) {
                 coroutineScope {
-                    uniqueArtistsToCheck.map { (name, mbid) ->
+                    unbatchedArtists.map { artist ->
                         async {
-                            val tags = gate.withPermit { provider.getArtistTags(name, mbid) }
-                            name.trim().lowercase() to isGatedByTags(tags)
+                            val tags = gate.withPermit { provider.getArtistTags(artist.name, artist.mbid) }
+                            artist.name.trim().lowercase() to isGatedByTags(tags)
                         }
                     }.awaitAll()
                 }
@@ -149,18 +156,31 @@ class MusicGateFilter(
         val preFiltered = artists.filterNot { isGatedByMetadata(title = "", artist = it.name) }
         if (preFiltered.isEmpty() || noTagRules) return preFiltered.take(maxResults)
 
-        val gate = Semaphore(4)
-        val checked = withTimeoutOrNull(ARTIST_GATE_BUDGET_MS) {
-            coroutineScope {
-                preFiltered.map { artist ->
-                    async {
-                        val tags = gate.withPermit { provider.getArtistTags(artist.name, artist.mbid) }
-                        if (isGatedByTags(tags)) null else artist
-                    }
-                }.awaitAll()
-            }
-        } ?: preFiltered
-        return checked.filterNotNull().take(maxResults)
+        val batched = withTimeoutOrNull(ENRICH_BUDGET_MS) {
+            provider.getArtistTagsBatch(preFiltered)
+        }.orEmpty()
+        val unbatched = preFiltered.filter { it.name.trim().lowercase() !in batched }
+        val maxFallback = if (provider.service == TasteService.LISTENBRAINZ) 3 else preFiltered.size
+
+        val fallbackTags = HashMap<String, List<TasteTag>>()
+        if (unbatched.isNotEmpty() && maxFallback > 0) {
+            val gate = Semaphore(3)
+            withTimeoutOrNull(ARTIST_GATE_BUDGET_MS) {
+                coroutineScope {
+                    unbatched.take(maxFallback).map { artist ->
+                        async {
+                            artist.name.trim().lowercase() to gate.withPermit { provider.getArtistTags(artist.name, artist.mbid) }
+                        }
+                    }.awaitAll()
+                }
+            }?.forEach { (key, tags) -> fallbackTags[key] = tags }
+        }
+
+        return preFiltered.filterNot { artist ->
+            val key = artist.name.trim().lowercase()
+            val tags = batched[key] ?: fallbackTags[key].orEmpty()
+            isGatedByTags(tags)
+        }.take(maxResults)
     }
 
     private fun containsPhrase(haystack: String, needle: String): Boolean {
